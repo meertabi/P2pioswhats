@@ -1,0 +1,580 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Global Hardened Primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    // Validation Blueprint: Public User Profile (No PII)
+    function isValidUserPublicProfile(data, targetUserId) {
+      return data.keys().hasAll([
+          'userId', 'username', 'displayName', 'userCode', 'bio',
+          'verificationBadge', 'isPremium', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'username', 'displayName', 'userCode', 'bio',
+          'avatarUrl', 'verificationBadge', 'isPremium', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.userId)
+        && data.userId == targetUserId
+        && data.username is string
+        && data.username.size() >= 4
+        && data.username.size() <= 32
+        && data.username.matches('^[a-zA-Z0-9_]+$')
+        && data.displayName is string
+        && data.displayName.size() >= 2
+        && data.displayName.size() <= 60
+        && data.userCode is string
+        && data.userCode.size() >= 4
+        && data.userCode.size() <= 32
+        && data.bio is string
+        && data.bio.size() <= 280
+        && (!('avatarUrl' in data) || (data.avatarUrl is string && data.avatarUrl.size() <= 300))
+        && data.verificationBadge is string
+        && data.verificationBadge in ['none', 'green', 'gold']
+        && data.isPremium is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: Private User PII & Backup Info
+    function isValidUserPrivateInfo(data, targetUserId) {
+      return data.keys().hasAll(['userId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'email', 'encryptedKeyBackup', 'createdAt', 'updatedAt'])
+        && isValidId(data.userId)
+        && data.userId == targetUserId
+        && (!('email' in data) || (data.email is string && data.email.size() <= 254))
+        && (!('encryptedKeyBackup' in data) || (data.encryptedKeyBackup is string && data.encryptedKeyBackup.size() <= 16384))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: 1-to-1 Conversation
+    function isValidConversation(data, convId) {
+      return data.keys().hasAll(['conversationId', 'ownerId', 'peerId', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['conversationId', 'ownerId', 'peerId', 'status', 'createdAt', 'updatedAt'])
+        && isValidId(data.conversationId)
+        && data.conversationId == convId
+        && isValidId(data.ownerId)
+        && isValidId(data.peerId)
+        && data.status is string
+        && data.status in ['active', 'archived']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: Conversation Member
+    function isValidConversationMember(data, convId, memberId) {
+      return data.keys().hasAll(['userId', 'conversationId', 'joinedAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'conversationId', 'joinedAt', 'updatedAt'])
+        && isValidId(data.userId)
+        && data.userId == memberId
+        && isValidId(data.conversationId)
+        && data.conversationId == convId
+        && data.joinedAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: Encrypted Message
+    function isValidConversationMessage(data, convId, msgId) {
+      return data.keys().hasAll([
+          'messageId', 'conversationId', 'senderId', 'ciphertext', 'iv',
+          'messageType', 'deletedForEveryone', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'messageId', 'conversationId', 'senderId', 'ciphertext', 'iv',
+          'messageType', 'deletedForEveryone', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.messageId)
+        && data.messageId == msgId
+        && isValidId(data.conversationId)
+        && data.conversationId == convId
+        && isValidId(data.senderId)
+        && data.ciphertext is string
+        && data.ciphertext.size() >= 1
+        && data.ciphertext.size() <= 65536
+        && data.iv is string
+        && data.iv.size() >= 8
+        && data.iv.size() <= 128
+        && data.messageType is string
+        && data.messageType in ['text', 'file']
+        && data.deletedForEveryone is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: 1-to-1 Audio-Only Call Session
+    function isValidCallSession(data, targetCallId) {
+      return data.keys().hasAll([
+          'callId', 'conversationId', 'callerUserId', 'calleeUserId',
+          'callerUid', 'calleeUid', 'callType', 'status',
+          'offerType', 'offerSdp', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'callId', 'conversationId', 'callerUserId', 'calleeUserId',
+          'callerUid', 'calleeUid', 'callType', 'status',
+          'offerType', 'offerSdp', 'answerType', 'answerSdp',
+          'createdAt', 'updatedAt', 'endedAt'
+        ])
+        && isValidId(data.callId)
+        && data.callId == targetCallId
+        && isValidId(data.conversationId)
+        && isValidId(data.callerUserId)
+        && isValidId(data.calleeUserId)
+        && data.callerUserId != data.calleeUserId
+        && isValidId(data.callerUid)
+        && isValidId(data.calleeUid)
+        && data.callerUid != data.calleeUid
+        && data.callType is string
+        && data.callType.size() == 5
+        && data.callType == 'audio'
+        && data.status is string
+        && data.status.size() >= 4
+        && data.status.size() <= 16
+        && data.status in ['ringing', 'accepted', 'rejected', 'missed', 'ended', 'busy']
+        && data.offerType is string
+        && data.offerType.size() == 5
+        && data.offerType == 'offer'
+        && data.offerSdp is string
+        && data.offerSdp.size() >= 1
+        && data.offerSdp.size() <= 32768
+        && (!('answerType' in data) || (data.answerType is string && data.answerType.size() == 6 && data.answerType == 'answer'))
+        && (!('answerSdp' in data) || (data.answerSdp is string && data.answerSdp.size() >= 1 && data.answerSdp.size() <= 32768))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && (!('endedAt' in data) || data.endedAt is timestamp);
+    }
+
+    // Validation Blueprint: WebRTC ICE Candidate
+    function isValidCallIceCandidate(data, targetCallId, targetCandId) {
+      return data.keys().hasAll([
+          'candidateId', 'callId', 'senderUid', 'recipientUid',
+          'candidate', 'sdpMLineIndex', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'candidateId', 'callId', 'senderUid', 'recipientUid',
+          'candidate', 'sdpMid', 'sdpMLineIndex', 'createdAt'
+        ])
+        && isValidId(data.candidateId)
+        && data.candidateId == targetCandId
+        && isValidId(data.callId)
+        && data.callId == targetCallId
+        && isValidId(data.senderUid)
+        && isValidId(data.recipientUid)
+        && data.senderUid != data.recipientUid
+        && data.candidate is string
+        && data.candidate.size() >= 1
+        && data.candidate.size() <= 4096
+        && (!('sdpMid' in data) || (data.sdpMid is string && data.sdpMid.size() <= 64))
+        && data.sdpMLineIndex is int
+        && data.sdpMLineIndex >= 0
+        && data.sdpMLineIndex <= 16
+        && data.createdAt is timestamp;
+    }
+
+    function isConvMember(convId) {
+      return isVerifiedUser()
+        && exists(/databases/$(database)/documents/conversations/$(convId))
+        && (
+          get(/databases/$(database)/documents/conversations/$(convId)).data.ownerId == request.auth.uid
+          || get(/databases/$(database)/documents/conversations/$(convId)).data.peerId == request.auth.uid
+          || exists(/databases/$(database)/documents/conversations/$(convId)/members/$(request.auth.uid))
+        );
+    }
+
+    function isConvActive(convId) {
+      return get(/databases/$(database)/documents/conversations/$(convId)).data.status == 'active';
+    }
+
+    function isCallParticipant(callId) {
+      return isVerifiedUser()
+        && exists(/databases/$(database)/documents/calls/$(callId))
+        && (
+          get(/databases/$(database)/documents/calls/$(callId)).data.callerUid == request.auth.uid
+          || get(/databases/$(database)/documents/calls/$(callId)).data.calleeUid == request.auth.uid
+        );
+    }
+
+    function isCallActive(callId) {
+      return get(/databases/$(database)/documents/calls/$(callId)).data.status in ['ringing', 'accepted'];
+    }
+
+    // Admins RBAC Registry (Server/Admin provisioned only; no client self-elevation)
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list, create, update, delete: if false;
+    }
+
+    // Connectivity Health Probe
+    match /test/{docId} {
+      allow get: if isValidId(docId) && docId == 'connection';
+      allow list, create, update, delete: if false;
+    }
+
+    // Users Collection (Non-PII profile fields)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isVerifiedUser() && resource.data.userId == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserPublicProfile(incoming(), userId)
+        && incoming().isPremium == false
+        && incoming().verificationBadge == 'none'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidUserPublicProfile(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().userCode == existing().userCode
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isOwner(userId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['username', 'displayName', 'bio', 'avatarUrl', 'updatedAt'])
+            && incoming().isPremium == existing().isPremium
+            && incoming().verificationBadge == existing().verificationBadge
+          )
+        );
+
+      allow delete: if isVerifiedUser() && isValidId(userId) && (isOwner(userId) || isAdmin());
+
+      // Split Collection: Strictly Isolated PII & Encrypted Backup
+      match /private/{docId} {
+        allow get: if isValidId(userId) && isValidId(docId) && docId == 'info' && (isOwner(userId) || isAdmin());
+        allow list: if isVerifiedUser() && resource.data.userId == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(docId)
+          && docId == 'info'
+          && isOwner(userId)
+          && isValidUserPrivateInfo(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(docId)
+          && docId == 'info'
+          && isOwner(userId)
+          && isValidUserPrivateInfo(incoming(), userId)
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'encryptedKeyBackup', 'updatedAt']);
+
+        allow delete: if isVerifiedUser() && isValidId(userId) && isValidId(docId) && (isOwner(userId) || isAdmin());
+      }
+    }
+
+    // 1-to-1 Conversations
+    match /conversations/{conversationId} {
+      allow get: if isValidId(conversationId)
+        && isVerifiedUser()
+        && (
+          existing().ownerId == request.auth.uid
+          || existing().peerId == request.auth.uid
+          || isAdmin()
+        );
+
+      allow list: if isVerifiedUser()
+        && (resource.data.ownerId == request.auth.uid || resource.data.peerId == request.auth.uid);
+
+      allow create: if isVerifiedUser()
+        && isValidId(conversationId)
+        && isValidConversation(incoming(), conversationId)
+        && incoming().ownerId == request.auth.uid
+        && incoming().status == 'active'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(conversationId)
+        && isValidConversation(incoming(), conversationId)
+        && incoming().conversationId == existing().conversationId
+        && incoming().ownerId == existing().ownerId
+        && incoming().peerId == existing().peerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            existing().status == 'active'
+            && (existing().ownerId == request.auth.uid || existing().peerId == request.auth.uid)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidId(conversationId)
+        && (existing().ownerId == request.auth.uid || isAdmin());
+
+      // Members Subcollection (Master Gate controlled by parent Conversation)
+      match /members/{memberId} {
+        allow get: if isValidId(conversationId) && isValidId(memberId) && (isConvMember(conversationId) || isAdmin());
+        allow list: if isVerifiedUser() && resource.data.userId == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidId(conversationId)
+          && isValidId(memberId)
+          && isValidConversationMember(incoming(), conversationId, memberId)
+          && exists(/databases/$(database)/documents/conversations/$(conversationId))
+          && (
+            get(/databases/$(database)/documents/conversations/$(conversationId)).data.ownerId == request.auth.uid
+            || get(/databases/$(database)/documents/conversations/$(conversationId)).data.peerId == request.auth.uid
+          )
+          && incoming().joinedAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isVerifiedUser()
+          && isValidId(conversationId)
+          && isValidId(memberId)
+          && isValidConversationMember(incoming(), conversationId, memberId)
+          && isConvMember(conversationId)
+          && incoming().userId == existing().userId
+          && incoming().conversationId == existing().conversationId
+          && incoming().joinedAt == existing().joinedAt
+          && incoming().updatedAt == request.time
+          && (
+            isAdmin()
+            || (
+              isOwner(memberId)
+              && incoming().diff(existing()).affectedKeys().hasOnly(['updatedAt'])
+            )
+          );
+
+        allow delete: if isVerifiedUser()
+          && isValidId(conversationId)
+          && isValidId(memberId)
+          && (isOwner(memberId) || isAdmin());
+      }
+
+      // Encrypted Messages Subcollection (Master Gate controlled by parent Conversation)
+      match /messages/{messageId} {
+        allow get: if isValidId(conversationId) && isValidId(messageId) && (isConvMember(conversationId) || isAdmin());
+        allow list: if isVerifiedUser() && resource.data.senderId == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidId(conversationId)
+          && isValidId(messageId)
+          && isValidConversationMessage(incoming(), conversationId, messageId)
+          && incoming().senderId == request.auth.uid
+          && incoming().deletedForEveryone == false
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isConvMember(conversationId)
+          && isConvActive(conversationId);
+
+        allow update: if isVerifiedUser()
+          && isValidId(conversationId)
+          && isValidId(messageId)
+          && isValidConversationMessage(incoming(), conversationId, messageId)
+          && isConvMember(conversationId)
+          && incoming().messageId == existing().messageId
+          && incoming().conversationId == existing().conversationId
+          && incoming().senderId == existing().senderId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            isAdmin()
+            || (
+              isConvActive(conversationId)
+              && existing().deletedForEveryone == false
+              && existing().senderId == request.auth.uid
+              && (
+                (
+                  incoming().deletedForEveryone == false
+                  && incoming().diff(existing()).affectedKeys().hasOnly(['ciphertext', 'iv', 'updatedAt'])
+                )
+                || (
+                  incoming().deletedForEveryone == true
+                  && incoming().diff(existing()).affectedKeys().hasOnly(['deletedForEveryone', 'ciphertext', 'iv', 'updatedAt'])
+                )
+              )
+            )
+          );
+
+        allow delete: if isVerifiedUser()
+          && isValidId(conversationId)
+          && isValidId(messageId)
+          && (
+            (isConvMember(conversationId) && existing().senderId == request.auth.uid)
+            || isAdmin()
+          );
+      }
+    }
+
+    // 1-to-1 Voice Call Signaling (Audio-Only WebRTC)
+    match /calls/{callId} {
+      allow get: if isValidId(callId)
+        && isVerifiedUser()
+        && (
+          existing().callerUid == request.auth.uid
+          || existing().calleeUid == request.auth.uid
+          || isAdmin()
+        );
+
+      allow list: if isVerifiedUser()
+        && (resource.data.callerUid == request.auth.uid || resource.data.calleeUid == request.auth.uid);
+
+      allow create: if isVerifiedUser()
+        && isValidId(callId)
+        && isValidCallSession(incoming(), callId)
+        && incoming().callerUid == request.auth.uid
+        && incoming().status == 'ringing'
+        && !('answerType' in incoming())
+        && !('answerSdp' in incoming())
+        && !('endedAt' in incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(callId)
+        && isValidCallSession(incoming(), callId)
+        && incoming().callId == existing().callId
+        && incoming().conversationId == existing().conversationId
+        && incoming().callerUserId == existing().callerUserId
+        && incoming().calleeUserId == existing().calleeUserId
+        && incoming().callerUid == existing().callerUid
+        && incoming().calleeUid == existing().calleeUid
+        && incoming().callType == existing().callType
+        && incoming().offerType == existing().offerType
+        && incoming().offerSdp == existing().offerSdp
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            existing().status in ['ringing', 'accepted']
+            && (
+              // Action 1: Callee accepts and attaches SDP answer
+              (
+                existing().calleeUid == request.auth.uid
+                && existing().status == 'ringing'
+                && incoming().status == 'accepted'
+                && ('answerType' in incoming())
+                && ('answerSdp' in incoming())
+                && !('endedAt' in incoming())
+                && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'answerType', 'answerSdp', 'updatedAt'])
+              )
+              // Action 2: Callee rejects or signals busy
+              || (
+                existing().calleeUid == request.auth.uid
+                && existing().status == 'ringing'
+                && incoming().status in ['rejected', 'busy']
+                && ('endedAt' in incoming())
+                && incoming().endedAt == request.time
+                && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'endedAt', 'updatedAt'])
+              )
+              // Action 3: Caller marks unanswered ringing call as missed
+              || (
+                existing().callerUid == request.auth.uid
+                && existing().status == 'ringing'
+                && incoming().status == 'missed'
+                && ('endedAt' in incoming())
+                && incoming().endedAt == request.time
+                && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'endedAt', 'updatedAt'])
+              )
+              // Action 4: Either participant ends an active or ringing call
+              || (
+                (existing().callerUid == request.auth.uid || existing().calleeUid == request.auth.uid)
+                && incoming().status == 'ended'
+                && ('endedAt' in incoming())
+                && incoming().endedAt == request.time
+                && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'endedAt', 'updatedAt'])
+              )
+            )
+          )
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidId(callId)
+        && (
+          existing().callerUid == request.auth.uid
+          || existing().calleeUid == request.auth.uid
+          || isAdmin()
+        );
+
+      // Caller ICE Candidates Subcollection (Master Gate controlled by parent CallSession)
+      match /callerCandidates/{candidateId} {
+        allow get: if isValidId(callId) && isValidId(candidateId) && (isCallParticipant(callId) || isAdmin());
+        allow list: if isVerifiedUser()
+          && (resource.data.senderUid == request.auth.uid || resource.data.recipientUid == request.auth.uid);
+
+        allow create: if isVerifiedUser()
+          && isValidId(callId)
+          && isValidId(candidateId)
+          && isValidCallIceCandidate(incoming(), callId, candidateId)
+          && incoming().senderUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && isCallParticipant(callId)
+          && isCallActive(callId)
+          && get(/databases/$(database)/documents/calls/$(callId)).data.callerUid == request.auth.uid
+          && incoming().recipientUid == get(/databases/$(database)/documents/calls/$(callId)).data.calleeUid;
+
+        allow update: if false;
+
+        allow delete: if isValidId(callId) && isValidId(candidateId) && (isCallParticipant(callId) || isAdmin());
+      }
+
+      // Callee ICE Candidates Subcollection (Master Gate controlled by parent CallSession)
+      match /calleeCandidates/{candidateId} {
+        allow get: if isValidId(callId) && isValidId(candidateId) && (isCallParticipant(callId) || isAdmin());
+        allow list: if isVerifiedUser()
+          && (resource.data.senderUid == request.auth.uid || resource.data.recipientUid == request.auth.uid);
+
+        allow create: if isVerifiedUser()
+          && isValidId(callId)
+          && isValidId(candidateId)
+          && isValidCallIceCandidate(incoming(), callId, candidateId)
+          && incoming().senderUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && isCallParticipant(callId)
+          && isCallActive(callId)
+          && get(/databases/$(database)/documents/calls/$(callId)).data.calleeUid == request.auth.uid
+          && incoming().recipientUid == get(/databases/$(database)/documents/calls/$(callId)).data.callerUid;
+
+        allow update: if false;
+
+        allow delete: if isValidId(callId) && isValidId(candidateId) && (isCallParticipant(callId) || isAdmin());
+      }
+    }
+  }
+}

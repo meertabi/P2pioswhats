@@ -1,0 +1,8 @@
+{
+  "name": "p2p chats",
+  "description": "Connect. Chat. Share. Private, real-time one-to-one messaging with genuine end-to-end encryption, encrypted file sharing, and privacy controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

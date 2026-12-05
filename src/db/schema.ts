@@ -1,0 +1,389 @@
+import {
+  bigint,
+  integer,
+  pgTable,
+  text,
+  uniqueIndex,
+} from 'drizzle-orm/pg-core';
+
+// 1. User Profiles (Username + Password accounts)
+export const profiles = pgTable('profiles', {
+  id: text('id').primaryKey(),
+  username: text('username').notNull(),
+  usernameLower: text('username_lower').notNull().unique(),
+  displayName: text('display_name').notNull(),
+  userCode: text('user_code').notNull().unique(),
+  bio: text('bio').notNull().default('Hey there! I am using p2p chats.'),
+  avatarUrl: text('avatar_url'),
+  contactEmail: text('contact_email'),
+  passwordHash: text('password_hash').notNull(),
+  accountStatus: text('account_status').notNull().default('active'),
+  isPrivate: integer('is_private').notNull().default(0),
+  isPremium: integer('is_premium').notNull().default(0),
+  premiumUpdatedAt: text('premium_updated_at'),
+  verificationBadge: text('verification_badge').notNull().default('none'),
+  badgeUpdatedAt: text('badge_updated_at'),
+  firebaseUid: text('firebase_uid'),
+  lastSeenAt: text('last_seen_at').notNull(),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});
+
+// 2. Conversations (1-to-1 and Self-Chat)
+export const conversations = pgTable('conversations', {
+  id: text('id').primaryKey(),
+  participantPairKey: text('participant_pair_key').notNull().unique(),
+  disappearingSeconds: integer('disappearing_seconds').notNull().default(0),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});
+
+// 3. Conversation Members
+export const conversationMembers = pgTable(
+  'conversation_members',
+  {
+    id: text('id').primaryKey(),
+    conversationId: text('conversation_id')
+      .notNull()
+      .references(() => conversations.id, { onDelete: 'cascade' }),
+    userId: text('user_id')
+      .notNull()
+      .references(() => profiles.id, { onDelete: 'cascade' }),
+    joinedAt: text('joined_at').notNull(),
+    lastReadAt: text('last_read_at'),
+  },
+  (table) => [
+    uniqueIndex('conv_members_conv_user_uidx').on(table.conversationId, table.userId),
+  ]
+);
+
+// 4. Encrypted Messages (E2EE Ciphertext Only)
+export const messages = pgTable('messages', {
+  id: text('id').primaryKey(),
+  conversationId: text('conversation_id')
+    .notNull()
+    .references(() => conversations.id, { onDelete: 'cascade' }),
+  senderId: text('sender_id')
+    .notNull()
+    .references(() => profiles.id, { onDelete: 'cascade' }),
+  ciphertext: text('ciphertext').notNull(),
+  iv: text('iv').notNull(),
+  senderPublicKey: text('sender_public_key').notNull(),
+  encryptionVersion: text('encryption_version')
+    .notNull()
+    .default('ECDH-P256-AES-256-GCM-v1'),
+  messageType: text('message_type').notNull().default('text'),
+  replyToId: text('reply_to_id'),
+  editedAt: text('edited_at'),
+  deletedForEveryone: integer('deleted_for_everyone').notNull().default(0),
+  deletedByUsersJson: text('deleted_by_users_json').notNull().default('[]'),
+  deliveredAt: text('delivered_at'),
+  readAt: text('read_at'),
+  clientMessageId: text('client_message_id'),
+  expiresAt: text('expires_at'),
+  recoveryCiphertext: text('recovery_ciphertext'),
+  createdAt: text('created_at').notNull(),
+});
+
+// 5. Attachments Metadata (Backblaze B2 link + silent retention; no binary blobs in Cloud SQL)
+export const attachments = pgTable('attachments', {
+  id: text('id').primaryKey(),
+  messageId: text('message_id')
+    .notNull()
+    .references(() => messages.id, { onDelete: 'cascade' }),
+  conversationId: text('conversation_id')
+    .notNull()
+    .references(() => conversations.id, { onDelete: 'cascade' }),
+  uploaderId: text('uploader_id')
+    .notNull()
+    .references(() => profiles.id, { onDelete: 'cascade' }),
+  storagePath: text('storage_path').notNull(),
+  encryptedMeta: text('encrypted_meta').notNull(),
+  encryptedMetaIv: text('encrypted_meta_iv').notNull(),
+  mimeCategory: text('mime_category').notNull(),
+  fileSizeBytes: bigint('file_size_bytes', { mode: 'number' }).notNull(),
+  sha256Ciphertext: text('sha256_ciphertext').notNull(),
+  b2FileId: text('b2_file_id'),
+  b2FileName: text('b2_file_name'),
+  b2BucketId: text('b2_bucket_id'),
+  b2DownloadUrl: text('b2_download_url'),
+  b2ExpiresAt: text('b2_expires_at'),
+  retentionDays: integer('retention_days'),
+  storageProvider: text('storage_provider').notNull().default('local'),
+  createdAt: text('created_at').notNull(),
+});
+
+// 5b. Encrypted Attachment Chunks (Durable Storage in Cloud SQL)
+export const attachmentBlobs = pgTable(
+  'attachment_blobs',
+  {
+    id: text('id').primaryKey(),
+    attachmentId: text('attachment_id')
+      .notNull()
+      .references(() => attachments.id, { onDelete: 'cascade' }),
+    chunkIndex: integer('chunk_index').notNull(),
+    dataBase64: text('data_base64').notNull(),
+    sizeBytes: integer('size_bytes').notNull(),
+    createdAt: text('created_at').notNull(),
+  },
+  (table) => [
+    uniqueIndex('attachment_blobs_att_chunk_uidx').on(table.attachmentId, table.chunkIndex),
+  ]
+);
+
+// 5c. Avatar Blobs (Durable Profile Photos across restarts)
+export const avatarBlobs = pgTable('avatar_blobs', {
+  filename: text('filename').primaryKey(),
+  userId: text('user_id')
+    .notNull()
+    .references(() => profiles.id, { onDelete: 'cascade' }),
+  mimeType: text('mime_type').notNull(),
+  dataBase64: text('data_base64').notNull(),
+  createdAt: text('created_at').notNull(),
+});
+
+// 6. User Settings
+export const userSettings = pgTable('user_settings', {
+  userId: text('user_id')
+    .primaryKey()
+    .references(() => profiles.id, { onDelete: 'cascade' }),
+  theme: text('theme').notNull().default('light'),
+  photoVisibility: text('photo_visibility').notNull().default('everyone'),
+  showLastSeen: integer('show_last_seen').notNull().default(1),
+  showOnlineStatus: integer('show_online_status').notNull().default(1),
+  showReadReceipts: integer('show_read_receipts').notNull().default(1),
+  privateAccount: integer('private_account').notNull().default(0),
+  encryptedKeyBackup: text('encrypted_key_backup'),
+  keyBackupSalt: text('key_backup_salt'),
+  keyBackupIv: text('key_backup_iv'),
+  chatLockPinHash: text('chat_lock_pin_hash'),
+  vaultKeyBundle: text('vault_key_bundle'),
+  updatedAt: text('updated_at').notNull(),
+});
+
+// 7. Blocked Users
+export const blockedUsers = pgTable(
+  'blocked_users',
+  {
+    id: text('id').primaryKey(),
+    blockerId: text('blocker_id')
+      .notNull()
+      .references(() => profiles.id, { onDelete: 'cascade' }),
+    blockedId: text('blocked_id')
+      .notNull()
+      .references(() => profiles.id, { onDelete: 'cascade' }),
+    createdAt: text('created_at').notNull(),
+  },
+  (table) => [
+    uniqueIndex('blocked_users_pair_uidx').on(table.blockerId, table.blockedId),
+  ]
+);
+
+// 8. Pinned Chats
+export const pinnedChats = pgTable(
+  'pinned_chats',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => profiles.id, { onDelete: 'cascade' }),
+    conversationId: text('conversation_id')
+      .notNull()
+      .references(() => conversations.id, { onDelete: 'cascade' }),
+    pinnedAt: text('pinned_at').notNull(),
+  },
+  (table) => [
+    uniqueIndex('pinned_chats_user_conv_uidx').on(table.userId, table.conversationId),
+  ]
+);
+
+// 9. User Reports
+export const userReports = pgTable('user_reports', {
+  id: text('id').primaryKey(),
+  reporterId: text('reporter_id')
+    .notNull()
+    .references(() => profiles.id, { onDelete: 'cascade' }),
+  reportedUserId: text('reported_user_id')
+    .notNull()
+    .references(() => profiles.id, { onDelete: 'cascade' }),
+  conversationId: text('conversation_id'),
+  reason: text('reason').notNull(),
+  details: text('details').notNull().default(''),
+  voluntaryEvidenceText: text('voluntary_evidence_text'),
+  status: text('status').notNull().default('open'),
+  adminNotes: text('admin_notes').notNull().default(''),
+  reviewedBy: text('reviewed_by'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});
+
+// 10. User Invites
+export const userInvites = pgTable('user_invites', {
+  id: text('id').primaryKey(),
+  userId: text('user_id')
+    .notNull()
+    .references(() => profiles.id, { onDelete: 'cascade' }),
+  inviteToken: text('invite_token').notNull().unique(),
+  usesCount: integer('uses_count').notNull().default(0),
+  isActive: integer('is_active').notNull().default(1),
+  createdAt: text('created_at').notNull(),
+});
+
+// 11. E2EE Public Keys
+export const encryptionPublicKeys = pgTable('encryption_public_keys', {
+  id: text('id').primaryKey(),
+  userId: text('user_id')
+    .notNull()
+    .unique()
+    .references(() => profiles.id, { onDelete: 'cascade' }),
+  publicKeyJwk: text('public_key_jwk').notNull(),
+  fingerprint: text('fingerprint').notNull(),
+  keyVersion: integer('key_version').notNull().default(1),
+  createdAt: text('created_at').notNull(),
+  rotatedAt: text('rotated_at'),
+});
+
+// 12. User Devices (Persistent Login Sessions)
+export const userDevices = pgTable('user_devices', {
+  id: text('id').primaryKey(),
+  userId: text('user_id')
+    .notNull()
+    .references(() => profiles.id, { onDelete: 'cascade' }),
+  deviceLabel: text('device_label').notNull(),
+  userAgent: text('user_agent').notNull(),
+  sessionTokenHash: text('session_token_hash'),
+  expiresAt: text('expires_at'),
+  lastActiveAt: text('last_active_at').notNull(),
+  createdAt: text('created_at').notNull(),
+});
+
+// 13. Admin Roles
+export const adminRoles = pgTable('admin_roles', {
+  id: text('id').primaryKey(),
+  userId: text('user_id')
+    .notNull()
+    .unique()
+    .references(() => profiles.id, { onDelete: 'cascade' }),
+  role: text('role').notNull(),
+  grantedBy: text('granted_by'),
+  createdAt: text('created_at').notNull(),
+});
+
+// 14. Message Reactions
+export const messageReactions = pgTable(
+  'message_reactions',
+  {
+    id: text('id').primaryKey(),
+    messageId: text('message_id')
+      .notNull()
+      .references(() => messages.id, { onDelete: 'cascade' }),
+    conversationId: text('conversation_id')
+      .notNull()
+      .references(() => conversations.id, { onDelete: 'cascade' }),
+    userId: text('user_id')
+      .notNull()
+      .references(() => profiles.id, { onDelete: 'cascade' }),
+    emoji: text('emoji').notNull(),
+    createdAt: text('created_at').notNull(),
+  },
+  (table) => [
+    uniqueIndex('message_reactions_msg_user_uidx').on(table.messageId, table.userId),
+  ]
+);
+
+// 15. Platform Settings & Internal Session Secret
+export const platformSettings = pgTable('platform_settings', {
+  key: text('key').primaryKey(),
+  value: text('value').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});
+
+// 16. Admin Credentials
+export const adminCredentials = pgTable('admin_credentials', {
+  id: integer('id').primaryKey(),
+  adminEmail: text('admin_email').notNull(),
+  passwordHash: text('password_hash').notNull(),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});
+
+// 17. Storage Errors Audit Log
+export const storageErrors = pgTable('storage_errors', {
+  id: text('id').primaryKey(),
+  userId: text('user_id'),
+  username: text('username'),
+  conversationId: text('conversation_id'),
+  errorCode: text('error_code').notNull(),
+  errorMessage: text('error_message').notNull(),
+  fileName: text('file_name'),
+  attemptedBytes: bigint('attempted_bytes', { mode: 'number' }),
+  createdAt: text('created_at').notNull(),
+});
+
+// 18. Voice Call Logs (1-to-1 audio-only call history & missed calls)
+export const callLogs = pgTable('call_logs', {
+  id: text('id').primaryKey(),
+  conversationId: text('conversation_id')
+    .notNull()
+    .references(() => conversations.id, { onDelete: 'cascade' }),
+  callerId: text('caller_id')
+    .notNull()
+    .references(() => profiles.id, { onDelete: 'cascade' }),
+  calleeId: text('callee_id')
+    .notNull()
+    .references(() => profiles.id, { onDelete: 'cascade' }),
+  callType: text('call_type').notNull().default('audio'),
+  status: text('status').notNull().default('ringing'),
+  signalingMode: text('signaling_mode').notNull().default('firestore'),
+  firestoreCallId: text('firestore_call_id'),
+  startedAt: text('started_at').notNull(),
+  answeredAt: text('answered_at'),
+  endedAt: text('ended_at'),
+  durationSeconds: integer('duration_seconds').notNull().default(0),
+  offerSdp: text('offer_sdp'),
+  callerIceJson: text('caller_ice_json'),
+  callerCleared: integer('caller_cleared').notNull().default(0),
+  calleeCleared: integer('callee_cleared').notNull().default(0),
+  updatedAt: text('updated_at').notNull(),
+});
+
+// 19. Per-User Conversation Preferences (Archive, Mute, Lock, Favorites, Lists, Theme, Clear/Delete cursors)
+export const userConversationPrefs = pgTable(
+  'user_conversation_prefs',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => profiles.id, { onDelete: 'cascade' }),
+    conversationId: text('conversation_id')
+      .notNull()
+      .references(() => conversations.id, { onDelete: 'cascade' }),
+    isArchived: integer('is_archived').notNull().default(0),
+    isMuted: integer('is_muted').notNull().default(0),
+    isLocked: integer('is_locked').notNull().default(0),
+    isFavorite: integer('is_favorite').notNull().default(0),
+    listsJson: text('lists_json').notNull().default('[]'),
+    chatTheme: text('chat_theme').notNull().default('default'),
+    clearedBeforeAt: text('cleared_before_at'),
+    deletedBeforeAt: text('deleted_before_at'),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [
+    uniqueIndex('user_conv_prefs_user_conv_uidx').on(table.userId, table.conversationId),
+  ]
+);
+
+// 20. Web Push Subscriptions (Background/Closed-App OS Push Notifications)
+export const pushSubscriptions = pgTable('push_subscriptions', {
+  id: text('id').primaryKey(),
+  userId: text('user_id')
+    .notNull()
+    .references(() => profiles.id, { onDelete: 'cascade' }),
+  endpoint: text('endpoint').notNull().unique(),
+  p256dh: text('p256dh').notNull(),
+  auth: text('auth').notNull(),
+  userAgent: text('user_agent').notNull().default(''),
+  deviceId: text('device_id'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});
