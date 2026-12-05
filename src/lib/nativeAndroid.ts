@@ -5,6 +5,8 @@ export interface P2PNativeBridge {
   getFcmToken?: () => string | null | undefined;
   getVersion?: () => string | null | undefined;
   unregisterPush?: () => void;
+  setCallAudioMode?: (active: boolean) => void;
+  micCheck?: () => string;
 }
 
 export interface NativeAndroidEventDetail {

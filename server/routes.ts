@@ -3812,6 +3812,7 @@ export function createApiRouter(): express.Router {
     signaling_mode: string;
     firestore_call_id: string | null;
     offer_sdp?: string | null;
+    answer_sdp?: string | null;
     caller_ice_json?: string | null;
     caller_cleared?: number;
     callee_cleared?: number;
@@ -3877,7 +3878,7 @@ export function createApiRouter(): express.Router {
   function expireStaleRingingCalls(): void {
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
-    const ringingCutoffIso = new Date(nowMs - 45 * 1000).toISOString();
+    const ringingCutoffIso = new Date(nowMs - 120 * 1000).toISOString();
     const staleRinging = db
       .prepare("SELECT * FROM call_logs WHERE status = 'ringing' AND started_at < ?")
       .all(ringingCutoffIso) as CallLogRow[];
@@ -3885,17 +3886,14 @@ export function createApiRouter(): express.Router {
       closeOrphanCallRow(row, 'missed', nowIso);
     }
 
-    // Clean up orphaned accepted calls when both participants disconnected or call ran > 6 hours
-    const acceptedOrphanCutoffIso = new Date(nowMs - 45 * 1000).toISOString();
+    // Clean up orphaned accepted calls when call ran > 6 hours or updated > 5 minutes ago
+    const acceptedOrphanCutoffIso = new Date(nowMs - 5 * 60 * 1000).toISOString();
     const acceptedMaxAgeIso = new Date(nowMs - 6 * 60 * 60 * 1000).toISOString();
     const staleAccepted = db
-      .prepare("SELECT * FROM call_logs WHERE status = 'accepted' AND updated_at < ?")
-      .all(acceptedOrphanCutoffIso) as CallLogRow[];
+      .prepare("SELECT * FROM call_logs WHERE status = 'accepted' AND (updated_at < ? OR started_at < ?)")
+      .all(acceptedOrphanCutoffIso, acceptedMaxAgeIso) as CallLogRow[];
     for (const row of staleAccepted) {
-      const bothOffline = !isUserOnline(row.caller_id) && !isUserOnline(row.callee_id);
-      if (bothOffline || row.started_at < acceptedMaxAgeIso) {
-        closeOrphanCallRow(row, 'ended', nowIso);
-      }
+      closeOrphanCallRow(row, 'ended', nowIso);
     }
   }
 
@@ -3956,6 +3954,23 @@ export function createApiRouter(): express.Router {
       req.userId!
     );
     await persistProfileToCloud(req.userId!).catch(() => {});
+    res.json({ ok: true });
+  });
+
+  router.post('/calls/:callId/heartbeat', requireAuth, (req: AuthedRequest, res) => {
+    const row = db
+      .prepare("SELECT * FROM call_logs WHERE id = ? AND status = 'accepted'")
+      .get(req.params.callId) as CallLogRow | undefined;
+    if (!row) {
+      res.status(404).json({ error: 'Accepted call not found.' });
+      return;
+    }
+    if (row.caller_id !== req.userId && row.callee_id !== req.userId) {
+      res.status(403).json({ error: 'Not authorized.' });
+      return;
+    }
+    const now = new Date().toISOString();
+    db.prepare('UPDATE call_logs SET updated_at = ? WHERE id = ?').run(now, row.id);
     res.json({ ok: true });
   });
 
@@ -4042,6 +4057,14 @@ export function createApiRouter(): express.Router {
         offerSdp = null;
       }
     }
+    let answerSdp: unknown = null;
+    if (row.answer_sdp) {
+      try {
+        answerSdp = JSON.parse(row.answer_sdp);
+      } catch {
+        answerSdp = null;
+      }
+    }
     let callerIceCandidates: unknown[] = [];
     if (row.caller_ice_json) {
       try {
@@ -4061,8 +4084,10 @@ export function createApiRouter(): express.Router {
           })
         : null,
       offerSdp,
+      answerSdp,
       callerIceCandidates,
       calleeOnline: isUserOnline(row.callee_id),
+      calleeHasFirebase: Boolean(peerRow?.firebase_uid),
     });
   });
 
@@ -4339,7 +4364,7 @@ export function createApiRouter(): express.Router {
 
   router.patch('/calls/:callId', requireAuth, async (req: AuthedRequest, res) => {
     try {
-      const { status, firestoreCallId } = (req.body || {}) as Record<string, unknown>;
+      const { status, firestoreCallId, signalingMode, answerSdp } = (req.body || {}) as Record<string, unknown>;
       const allowedStatuses = new Set(['accepted', 'rejected', 'missed', 'ended', 'busy', 'failed']);
       if (typeof status !== 'string' || !allowedStatuses.has(status)) {
         res.status(400).json({ error: 'Invalid call status.' });
@@ -4415,10 +4440,23 @@ export function createApiRouter(): express.Router {
           ? firestoreCallId.trim()
           : row.firestore_call_id;
 
+      const nextSignalingMode =
+        signalingMode === 'websocket' || signalingMode === 'firestore'
+          ? signalingMode
+          : row.signaling_mode;
+      const nextAnswerSdp: string | null =
+        answerSdp && typeof answerSdp === 'object'
+          ? JSON.stringify(answerSdp)
+          : typeof answerSdp === 'string' && answerSdp.trim()
+            ? JSON.stringify({ type: 'answer', sdp: answerSdp })
+            : row.answer_sdp ?? null;
+
       db.prepare(
         `UPDATE call_logs
          SET status = ?,
              firestore_call_id = ?,
+             signaling_mode = ?,
+             answer_sdp = ?,
              answered_at = ?,
              ended_at = ?,
              duration_seconds = ?,
@@ -4429,6 +4467,8 @@ export function createApiRouter(): express.Router {
       ).run(
         status,
         nextFirestoreCallId,
+        nextSignalingMode,
+        nextAnswerSdp,
         answeredAt,
         endedAt,
         durationSeconds,

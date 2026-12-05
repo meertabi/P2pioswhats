@@ -61,15 +61,18 @@ export async function getUserAudioStream(): Promise<MediaStream> {
   if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
     throw new Error('Microphone access is not supported in this browser.');
   }
-  // Strictly voice-only: video is always false
-  return navigator.mediaDevices.getUserMedia({
-    audio: {
-      echoCancellation: true,
-      noiseSuppression: true,
-      autoGainControl: true,
-    },
-    video: false,
-  });
+  try {
+    return await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+      video: false,
+    });
+  } catch {
+    return navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+  }
 }
 
 export { formatCallDuration } from './callHelpers.ts';

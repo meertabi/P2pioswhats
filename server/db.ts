@@ -398,6 +398,7 @@ db.exec(`
 `);
 
 ensureColumn('call_logs', 'offer_sdp', 'TEXT');
+ensureColumn('call_logs', 'answer_sdp', 'TEXT');
 ensureColumn('call_logs', 'caller_ice_json', 'TEXT');
 ensureColumn('call_logs', 'caller_cleared', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('call_logs', 'callee_cleared', 'INTEGER NOT NULL DEFAULT 0');

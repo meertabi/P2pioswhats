@@ -28,6 +28,7 @@ import {
   stopOutgoingRingback,
 } from '../lib/notifications.ts';
 import type { FirestoreCallDoc } from '../lib/voiceCall.ts';
+import { callLog, callError } from '../lib/callDebug.ts';
 
 export type ActiveCallUiState =
   | 'idle'
@@ -105,7 +106,7 @@ const CallContext = createContext<CallContextValue>({
   subscribeConversationCallsChanged: () => () => {},
 });
 
-const RING_TIMEOUT_MS = 45000;
+const RING_TIMEOUT_MS = 120000;
 
 function readSeenAt(userId?: string): string | null {
   if (!userId) return null;
@@ -137,6 +138,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
   const remoteDescSetRef = useRef(false);
   const pendingIncomingOfferRef = useRef<RTCSessionDescriptionInit | null>(null);
   const ringTimeoutRef = useRef<number | null>(null);
+  const answerPollTimerRef = useRef<number | null>(null);
   const durationTimerRef = useRef<number | null>(null);
   const disconnectGraceTimerRef = useRef<number | null>(null);
   const firestoreCallUnsubRef = useRef<Unsubscribe | null>(null);
@@ -382,6 +384,10 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
       window.clearTimeout(ringTimeoutRef.current);
       ringTimeoutRef.current = null;
     }
+    if (answerPollTimerRef.current !== null) {
+      window.clearInterval(answerPollTimerRef.current);
+      answerPollTimerRef.current = null;
+    }
     if (durationTimerRef.current !== null) {
       window.clearInterval(durationTimerRef.current);
       durationTimerRef.current = null;
@@ -406,8 +412,15 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const setCallAudioMode = useCallback((active: boolean) => {
+    try {
+      window.P2PNative?.setCallAudioMode?.(active);
+    } catch {}
+  }, []);
+
   const cleanupCallResources = useCallback(() => {
     clearTimersAndSignaling();
+    setCallAudioMode(false);
     pendingIceCandidatesRef.current = [];
     syncedCandidatesRef.current.clear();
     pendingIncomingOfferRef.current = null;
@@ -459,7 +472,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
     }
 
     setActiveCall(null);
-  }, [clearTimersAndSignaling]);
+  }, [clearTimersAndSignaling, setCallAudioMode]);
 
   const cleanupRef = useRef(cleanupCallResources);
   cleanupRef.current = cleanupCallResources;
@@ -476,6 +489,40 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
       cleanupRef.current();
     };
   }, []);
+
+  // Active call heartbeat every 20s
+  useEffect(() => {
+    if (!activeCall || activeCall.state !== 'active' || !activeCall.callId || activeCall.callId === 'pending') {
+      return;
+    }
+    const callId = activeCall.callId;
+    callLog('caller', `Starting active call heartbeat loop for call ${callId}`);
+    const timer = window.setInterval(() => {
+      void fetch(`/api/calls/${encodeURIComponent(callId)}/heartbeat`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+          ...(getAuthToken() ? { Authorization: `Bearer ${getAuthToken()}` } : {}),
+        },
+      })
+        .then((res) => {
+          if (!res.ok) {
+            callError('caller', `Heartbeat returned status ${res.status}`);
+          } else {
+            callLog('caller', `Heartbeat ack OK for call ${callId}`);
+          }
+        })
+        .catch((err) => {
+          callError('caller', 'Heartbeat fetch error', err);
+        });
+    }, 20000);
+
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [activeCall?.callId, activeCall?.state]);
 
   const startDurationTicker = useCallback((startMs: number) => {
     if (durationTimerRef.current !== null) {
@@ -602,19 +649,26 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
       }
 
       pc.ontrack = (event) => {
+        callLog('caller', 'Remote audio track received', event.streams);
         if (event.track.kind !== 'audio') return;
         const stream = event.streams?.[0];
         if (stream) {
           remoteStreamRef.current = stream;
           if (remoteAudioRef.current) {
             remoteAudioRef.current.srcObject = stream;
-            void remoteAudioRef.current.play().catch(() => {});
+            remoteAudioRef.current.muted = false;
+            void remoteAudioRef.current.play().catch(() => {
+              showToast('Tap anywhere to enable call audio', 'info');
+            });
           }
         } else {
           remoteStream.addTrack(event.track);
           if (remoteAudioRef.current) {
             remoteAudioRef.current.srcObject = remoteStream;
-            void remoteAudioRef.current.play().catch(() => {});
+            remoteAudioRef.current.muted = false;
+            void remoteAudioRef.current.play().catch(() => {
+              showToast('Tap anywhere to enable call audio', 'info');
+            });
           }
         }
       };
@@ -687,6 +741,8 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
         const iceState = pc.iceConnectionState;
 
         if (state === 'connected' || iceState === 'connected' || iceState === 'completed') {
+          callLog('caller', `Connection established (state=${state}, ice=${iceState})`);
+          setCallAudioMode(true);
           if (disconnectGraceTimerRef.current !== null) {
             window.clearTimeout(disconnectGraceTimerRef.current);
             disconnectGraceTimerRef.current = null;
@@ -850,7 +906,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
           conversationId,
           direction: 'outgoing',
           peer,
-          state: created.calleeOnline ? 'ringing' : 'calling',
+          state: 'ringing',
           signalingMode: effectiveMode,
           firestoreCallId: effectiveFsId,
           calleeFirebaseUid: created.calleeFirebaseUid || peer.firebaseUid || null,
@@ -961,6 +1017,68 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
         notifyConvCallChanged(conversationId);
         void refreshCallHistory();
 
+        if (answerPollTimerRef.current !== null) {
+          window.clearInterval(answerPollTimerRef.current);
+          answerPollTimerRef.current = null;
+        }
+        answerPollTimerRef.current = window.setInterval(async () => {
+          const curr = activeCallRef.current;
+          if (!curr || curr.callId !== callRecord.id || curr.state === 'active' || curr.state === 'connecting') {
+            if (answerPollTimerRef.current !== null) {
+              window.clearInterval(answerPollTimerRef.current);
+              answerPollTimerRef.current = null;
+            }
+            return;
+          }
+          if (remoteDescSetRef.current) {
+            if (answerPollTimerRef.current !== null) {
+              window.clearInterval(answerPollTimerRef.current);
+              answerPollTimerRef.current = null;
+            }
+            return;
+          }
+          try {
+            const activeRes = await apiRequest<{
+              call: CallLogItem | null;
+              answerSdp?: RTCSessionDescriptionInit | { sdp?: string } | null;
+            }>('/calls/active');
+            if (activeRes.call && activeRes.call.id === callRecord.id) {
+              if (activeRes.call.status === 'accepted' && activeRes.answerSdp) {
+                const sdp =
+                  typeof activeRes.answerSdp === 'string'
+                    ? activeRes.answerSdp
+                    : 'sdp' in activeRes.answerSdp
+                      ? activeRes.answerSdp.sdp
+                      : null;
+                if (sdp && !remoteDescSetRef.current) {
+                  stopOutgoingRingback();
+                  if (ringTimeoutRef.current !== null) {
+                    window.clearTimeout(ringTimeoutRef.current);
+                    ringTimeoutRef.current = null;
+                  }
+                  if (answerPollTimerRef.current !== null) {
+                    window.clearInterval(answerPollTimerRef.current);
+                    answerPollTimerRef.current = null;
+                  }
+                  const activePc = pcRef.current;
+                  if (activePc) {
+                    await activePc.setRemoteDescription(new RTCSessionDescription({ type: 'answer', sdp }));
+                    remoteDescSetRef.current = true;
+                    await flushPendingIce(activePc);
+                    setActiveCall((prev) =>
+                      prev && prev.callId === callRecord.id ? { ...prev, state: 'connecting' } : prev
+                    );
+                  }
+                }
+              } else if (['rejected', 'busy', 'ended', 'missed'].includes(activeRes.call.status)) {
+                cleanupCallResources();
+                notifyConvCallChanged(conversationId);
+                void refreshCallHistory();
+              }
+            }
+          } catch {}
+        }, 2000);
+
         ringTimeoutRef.current = window.setTimeout(() => {
           ringTimeoutRef.current = null;
           const curr = activeCallRef.current;
@@ -1054,6 +1172,44 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
         pc.addTrack(track, stream);
       }
 
+      const sender = pc.getSenders().find((s) => s.track && s.track.kind === 'audio');
+      if (!sender || !sender.track) {
+        throw new Error('Microphone track could not be attached.');
+      }
+      sender.track.enabled = true;
+      sender.track.onmute = () => {
+        callLog('callee', 'OWN MIC TRACK MUTED');
+        showToast('Microphone is muted by the system - check permissions', 'error');
+      };
+      sender.track.onunmute = () => callLog('callee', 'own mic unmuted');
+      setCallAudioMode(true);
+
+      window.setTimeout(async () => {
+        try {
+          if (pcRef.current && activeCallRef.current?.state === 'active') {
+            const senders = pcRef.current.getSenders();
+            for (const s of senders) {
+              if (s.track && s.track.kind === 'audio' && typeof s.getStats === 'function') {
+                const stats = await s.getStats();
+                let bytesSent = 0;
+                stats.forEach((rep) => {
+                  if (rep.type === 'outbound-rtp' && typeof rep.bytesSent === 'number') {
+                    bytesSent = rep.bytesSent;
+                  }
+                });
+                if (bytesSent === 0) {
+                  callError('callee', 'Outbound audio bytesSent is 0 after 3s');
+                  showToast(
+                    'Microphone se awaaz nahi ja rahi. APK me Settings > Permissions > Microphone check karein.',
+                    'error'
+                  );
+                }
+              }
+            }
+          }
+        } catch {}
+      }, 3000);
+
       if (
         current.signalingMode === 'firestore' &&
         current.firestoreCallId &&
@@ -1071,7 +1227,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
 
       const waitForIncomingOffer = async (
         targetCallId: string,
-        timeoutMs = 4500
+        timeoutMs = 15000
       ): Promise<RTCSessionDescriptionInit | null> => {
         if (pendingIncomingOfferRef.current?.sdp) {
           return pendingIncomingOfferRef.current;
@@ -1122,7 +1278,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
         return pendingIncomingOfferRef.current;
       };
 
-      const offer = await waitForIncomingOffer(current.callId, 4500);
+      const offer = await waitForIncomingOffer(current.callId, 15000);
       if (!offer || !offer.sdp) {
         throw new Error('Call offer missing. Please ask the caller to ring again.');
       }
@@ -1130,6 +1286,33 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
       await pc.setRemoteDescription(new RTCSessionDescription(offer));
       remoteDescSetRef.current = true;
       await flushPendingIce(pc);
+
+      const icePollTimer = window.setInterval(async () => {
+        const curr = activeCallRef.current;
+        if (!curr || curr.callId !== current.callId || curr.state === 'active') {
+          window.clearInterval(icePollTimer);
+          return;
+        }
+        try {
+          const res = await apiRequest<{ callerIceCandidates?: RTCIceCandidateInit[] }>('/calls/active');
+          if (Array.isArray(res.callerIceCandidates)) {
+            let seenSet = syncedCandidatesRef.current.get(current.callId);
+            if (!seenSet) {
+              seenSet = new Set();
+              syncedCandidatesRef.current.set(current.callId, seenSet);
+            }
+            for (const cand of res.callerIceCandidates) {
+              const key = `${cand.candidate || ''}|${cand.sdpMid || ''}|${cand.sdpMLineIndex ?? ''}`;
+              if (!seenSet.has(key)) {
+                seenSet.add(key);
+                void handleRemoteIceCandidate(cand);
+              }
+            }
+          }
+        } catch {
+          // Ignore
+        }
+      }, 2000);
 
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
@@ -1155,10 +1338,41 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
         payload: { sdp: answer.sdp, type: answer.type },
       });
 
-      await apiRequest(`/calls/${current.callId}`, {
+      const effectiveSignalingMode =
+        current.signalingMode === 'firestore' && !myFbUid ? 'websocket' : current.signalingMode;
+
+      const patchRes = await fetch(`/api/calls/${encodeURIComponent(current.callId)}`, {
         method: 'PATCH',
-        body: JSON.stringify({ status: 'accepted' }),
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+          ...(getAuthToken() ? { Authorization: `Bearer ${getAuthToken()}` } : {}),
+        },
+        body: JSON.stringify({
+          status: 'accepted',
+          signalingMode: effectiveSignalingMode,
+          answerSdp: answer.sdp,
+        }),
       });
+
+      if (!patchRes.ok) {
+        if (patchRes.status === 409 || patchRes.status === 403) {
+          callLog('callee', `Accept call rejected with status ${patchRes.status} — call already ended`);
+          showToast('Ye call khatam ho chuki hai', 'info');
+          sendWsEvent('call:signal', {
+            callId: current.callId,
+            conversationId: current.conversationId,
+            targetUserId: current.peer.id,
+            signalType: 'reject',
+            payload: {},
+          });
+          cleanupCallResources();
+          return;
+        }
+        const errJson = await patchRes.json().catch(() => ({}));
+        throw new Error((errJson as { error?: string }).error || 'Failed to accept call.');
+      }
 
       const answeredNow = Date.now();
       startDurationTicker(answeredNow);
