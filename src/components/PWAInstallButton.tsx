@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Download, Share, Smartphone, X } from 'lucide-react';
 import { usePWAInstall } from '../hooks/usePWAInstall.ts';
+import { isNativeAndroid } from '../lib/nativeAndroid.ts';
 
 interface PWAInstallButtonProps {
   enabled?: boolean;
@@ -16,6 +17,7 @@ export function PWAInstallButton({
   const { canNativeInstall, isInstalled, isIOS, promptInstall } = usePWAInstall();
   const [guideOpen, setGuideOpen] = useState(false);
 
+  if (isNativeAndroid()) return null;
   if (!enabled || isInstalled) return null;
 
   // In header, show whenever native install is available or on iOS Safari

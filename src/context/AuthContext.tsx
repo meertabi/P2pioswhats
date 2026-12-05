@@ -30,6 +30,7 @@ import {
   unsubscribeWebPush,
 } from '../lib/notifications.ts';
 import { clearAllOfflineDataForUser } from '../lib/offlineStore.ts';
+import { nativeRegisterPush, nativeUnregisterPush } from '../lib/nativeAndroid.ts';
 import { clearShellCache, readShellCache, writeShellCache } from '../lib/shellCache.ts';
 import { useTheme } from './ThemeContext.tsx';
 
@@ -460,6 +461,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
     cachedUserIdRef.current = data.user.id;
     setUser(data.user);
+    void nativeRegisterPush();
     setSettings(data.settings);
     setLoggedInHint(true);
     writeShellCache({ user: data.user, settings: data.settings });
@@ -679,6 +681,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       cachedUserIdRef.current = restored.user.id;
       setAuthToken(restored.token);
       setUser(restored.user);
+      void nativeRegisterPush();
       setSettings(restored.settings);
       setLoggedInHint(true);
       writeShellCache({ user: restored.user, settings: restored.settings });
@@ -928,6 +931,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
         setAuthToken(res.token);
         setUser(res.user);
+        void nativeRegisterPush();
         writeShellCache({ user: res.user, settings: null, conversations: [] });
         syncThemeWithServer(res.user.theme);
 
@@ -991,6 +995,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     disconnectMeteredRealtime(null);
     disconnectWs();
     const endpoint = await unsubscribeWebPush().catch(() => null);
+    await nativeUnregisterPush().catch(() => {});
     try {
       await apiRequest('/auth/logout', {
         method: 'POST',

@@ -19,6 +19,7 @@ import {
   subscribeNavigation,
   type NavigationSnapshot,
 } from './lib/navigation.ts';
+import { initNativeAndroidBridge } from './lib/nativeAndroid.ts';
 
 const ChatWorkspace = lazy(() =>
   import('./components/ChatWorkspace.tsx').then((m) => ({ default: m.ChatWorkspace }))
@@ -408,6 +409,26 @@ export default function App() {
         });
     }, 1500);
     return () => window.clearTimeout(timer);
+  }, []);
+
+  useEffect(() => {
+    return initNativeAndroidBridge({
+      onForeground: () => {
+        window.dispatchEvent(new Event('pageshow'));
+      },
+      onOpenUrl: (url) => {
+        try {
+          const parsed = new URL(url, window.location.origin);
+          if (parsed.origin === window.location.origin) {
+            navigateTo(`${parsed.pathname}${parsed.search}${parsed.hash}`);
+          }
+        } catch {
+          if (url.startsWith('/')) {
+            navigateTo(url);
+          }
+        }
+      },
+    });
   }, []);
 
   return (
