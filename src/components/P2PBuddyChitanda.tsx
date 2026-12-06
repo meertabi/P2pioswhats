@@ -1,6 +1,7 @@
 import React, { Component, Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { apiRequest } from '../lib/api.ts';
 import { playBuddySfx } from '../lib/buddySfx.ts';
+import { useCalls } from '../context/CallContext.tsx';
 import {
   incrementBuddyPetCount,
   saveBuddyPositionRatio,
@@ -129,8 +130,10 @@ interface P2PBuddyChitandaProps {
 }
 
 export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyChitandaProps) {
+  const { activeCall } = useCalls();
   const prefs = useBuddyPrefs();
-  const isMounted = adminEnabled && prefs.enabled && !prefs.hidden;
+  const isCallActive = Boolean(activeCall);
+  const isMounted = adminEnabled && prefs.enabled && !prefs.hidden && !isCallActive;
   const isVisible = isMounted && !suspended;
   const suspendedRef = useRef(suspended);
   suspendedRef.current = suspended;
@@ -555,7 +558,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
 
   // Mini-Game ("Catch Miko") 1s countdown loop
   useEffect(() => {
-    if (!miniGame.active) return;
+    if (!isMounted || !miniGame.active) return;
     const timer = window.setInterval(() => {
       setMiniGame((prev) => {
         if (!prev.active) return prev;
@@ -570,10 +573,14 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
       });
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [miniGame.active, setBehaviorState, showBubble, spawnParticle]);
+  }, [isMounted, miniGame.active, setBehaviorState, showBubble, spawnParticle]);
 
   // Optional window event hook so mini-game could still be launched externally if needed
   useEffect(() => {
+    if (!isMounted) {
+      setMiniGame({ active: false, score: 0, secondsLeft: 0 });
+      return;
+    }
     const onStartGame = () => {
       setMiniGame({ active: true, score: 0, secondsLeft: 15 });
       setMood('happy');
@@ -583,7 +590,7 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
     };
     window.addEventListener('p2p:buddy-start-minigame', onStartGame);
     return () => window.removeEventListener('p2p:buddy-start-minigame', onStartGame);
-  }, [setBehaviorState, showBubble]);
+  }, [isMounted, setBehaviorState, showBubble]);
 
   // Main 60fps Animation + Physics + Behavior Engine
   useEffect(() => {

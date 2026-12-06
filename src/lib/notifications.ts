@@ -365,6 +365,7 @@ export async function showIncomingBrowserNotification(options: {
 }
 
 let incomingRingTimer: number | null = null;
+let incomingRingBurstTimer: number | null = null;
 let outgoingRingTimer: number | null = null;
 
 function getAudioContext(): AudioContext | null {
@@ -380,6 +381,17 @@ function getAudioContext(): AudioContext | null {
     void sharedAudioCtx.resume().catch(() => {});
   }
   return sharedAudioCtx;
+}
+
+export function suspendNotificationAudio(): void {
+  if (!sharedAudioCtx) return;
+  try {
+    if (sharedAudioCtx.state === 'running') {
+      void sharedAudioCtx.suspend().catch(() => {});
+    }
+  } catch {
+    // Ignore audio context suspend errors
+  }
 }
 
 function playTonePulse(freqA: number, freqB: number, durationSec: number, volume = 0.055): void {
@@ -412,6 +424,11 @@ export function stopIncomingRingtone(): void {
     window.clearInterval(incomingRingTimer);
     incomingRingTimer = null;
   }
+  if (incomingRingBurstTimer !== null) {
+    window.clearTimeout(incomingRingBurstTimer);
+    incomingRingBurstTimer = null;
+  }
+  suspendNotificationAudio();
 }
 
 export function startIncomingRingtone(): void {
@@ -420,7 +437,11 @@ export function startIncomingRingtone(): void {
   stopOutgoingRingback();
   const playBurst = () => {
     playTonePulse(659.25, 830.61, 0.35, 0.06);
-    window.setTimeout(() => {
+    if (incomingRingBurstTimer !== null) {
+      window.clearTimeout(incomingRingBurstTimer);
+    }
+    incomingRingBurstTimer = window.setTimeout(() => {
+      incomingRingBurstTimer = null;
       if (incomingRingTimer !== null) {
         playTonePulse(659.25, 830.61, 0.35, 0.06);
       }
@@ -435,6 +456,7 @@ export function stopOutgoingRingback(): void {
     window.clearInterval(outgoingRingTimer);
     outgoingRingTimer = null;
   }
+  suspendNotificationAudio();
 }
 
 export function startOutgoingRingback(): void {

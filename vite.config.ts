@@ -18,6 +18,7 @@ export default defineConfig(() => {
           'pwa-192x192.png',
           'pwa-512x512.png',
           'pwa-maskable-512x512.png',
+          'assets/aistudio/file_0000000074a48211a5d7bb8a177e724c_74eb6858.png',
           'push-sw.js',
         ],
         manifest: {
@@ -30,7 +31,7 @@ export default defineConfig(() => {
           display: 'standalone',
           orientation: 'portrait-primary',
           theme_color: '#00A884',
-          background_color: '#0B141A',
+          background_color: '#000000',
           categories: ['communication', 'social'],
           icons: [
             {

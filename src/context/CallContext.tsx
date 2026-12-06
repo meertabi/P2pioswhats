@@ -26,7 +26,9 @@ import {
   startOutgoingRingback,
   stopIncomingRingtone,
   stopOutgoingRingback,
+  suspendNotificationAudio,
 } from '../lib/notifications.ts';
+import { setBuddyAudioBlockedForCall, suspendBuddyAudio } from '../lib/buddySfx.ts';
 import type { FirestoreCallDoc } from '../lib/voiceCall.ts';
 import { callLog, callError } from '../lib/callDebug.ts';
 
@@ -172,6 +174,8 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
   const durationTimerRef = useRef<number | null>(null);
   const disconnectGraceTimerRef = useRef<number | null>(null);
   const connectingTimeoutRef = useRef<number | null>(null);
+  const rtpStatsTimerRef = useRef<number | null>(null);
+  const rtpStatsCheckedRef = useRef(false);
   const iceRestartAttemptedRef = useRef(false);
   const firestoreCallUnsubRef = useRef<Unsubscribe | null>(null);
   const firestoreCandUnsubRef = useRef<Unsubscribe | null>(null);
@@ -464,6 +468,10 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
       window.clearTimeout(connectingTimeoutRef.current);
       connectingTimeoutRef.current = null;
     }
+    if (rtpStatsTimerRef.current !== null) {
+      window.clearTimeout(rtpStatsTimerRef.current);
+      rtpStatsTimerRef.current = null;
+    }
     if (outgoingIceBufferRef.current) {
       if (outgoingIceBufferRef.current.timer !== null) {
         window.clearTimeout(outgoingIceBufferRef.current.timer);
@@ -484,9 +492,99 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
     } catch {}
   }, []);
 
+  const ensureSendRecvAudioTransceivers = useCallback(
+    async (pc: RTCPeerConnection, localAudioTrack?: MediaStreamTrack | null) => {
+      try {
+        const transceivers = pc.getTransceivers();
+        let attachedTrack = false;
+        for (const t of transceivers) {
+          const isAudio =
+            t.receiver?.track?.kind === 'audio' ||
+            t.sender?.track?.kind === 'audio' ||
+            (!t.receiver?.track && !t.sender?.track);
+          if (!isAudio) continue;
+          if (t.direction !== 'sendrecv') {
+            t.direction = 'sendrecv';
+          }
+          if (localAudioTrack) {
+            if (!t.sender.track || t.sender.track.id !== localAudioTrack.id) {
+              await t.sender.replaceTrack(localAudioTrack).catch(() => {});
+            }
+            attachedTrack = true;
+          }
+        }
+        if (localAudioTrack && !attachedTrack && localStreamRef.current) {
+          pc.addTrack(localAudioTrack, localStreamRef.current);
+        }
+      } catch {
+        // Ignore transceiver adjustment errors on older WebViews
+      }
+    },
+    []
+  );
+
+  const scheduleRtpHealthCheck = useCallback(
+    (pc: RTCPeerConnection, callId: string, role: 'caller' | 'callee') => {
+      if (rtpStatsCheckedRef.current || rtpStatsTimerRef.current !== null) return;
+      rtpStatsTimerRef.current = window.setTimeout(async () => {
+        rtpStatsTimerRef.current = null;
+        if (rtpStatsCheckedRef.current) return;
+        const live = activeCallRef.current;
+        if (!live || live.callId !== callId || live.state !== 'active' || pcRef.current !== pc) {
+          return;
+        }
+        rtpStatsCheckedRef.current = true;
+        try {
+          if (!live.muted) {
+            for (const s of pc.getSenders()) {
+              if (s.track && s.track.kind === 'audio') {
+                s.track.enabled = true;
+                if (typeof s.getStats === 'function') {
+                  const stats = await s.getStats();
+                  let bytesSent = 0;
+                  stats.forEach((rep) => {
+                    if (rep.type === 'outbound-rtp' && typeof rep.bytesSent === 'number') {
+                      bytesSent += rep.bytesSent;
+                    }
+                  });
+                  if (bytesSent === 0) {
+                    callError(role, 'Outbound audio bytesSent is 0 after 3s');
+                    showToast(
+                      'Microphone se awaaz nahi ja rahi. App me Microphone permission check karein.',
+                      'error'
+                    );
+                  }
+                }
+              }
+            }
+          }
+          for (const r of pc.getReceivers()) {
+            if (r.track && r.track.kind === 'audio' && typeof r.getStats === 'function') {
+              const stats = await r.getStats();
+              let bytesReceived = 0;
+              stats.forEach((rep) => {
+                if (rep.type === 'inbound-rtp' && typeof rep.bytesReceived === 'number') {
+                  bytesReceived += rep.bytesReceived;
+                }
+              });
+              if (bytesReceived === 0) {
+                callLog(role, 'Inbound audio bytesReceived is 0 after 3s (peer mic may be muted)');
+              }
+            }
+          }
+        } catch {
+          // Ignore non-fatal stats read errors
+        }
+      }, 3000);
+    },
+    [showToast]
+  );
+
   const cleanupCallResources = useCallback(() => {
     clearTimersAndSignaling();
     setCallAudioMode(false);
+    setBuddyAudioBlockedForCall(false);
+    rtpStatsCheckedRef.current = false;
     iceRestartAttemptedRef.current = false;
     pendingIceCandidatesRef.current = [];
     syncedCandidatesRef.current.clear();
@@ -530,7 +628,11 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
     }
 
     if (remoteAudioRef.current) {
+      try {
+        remoteAudioRef.current.pause();
+      } catch {}
       remoteAudioRef.current.srcObject = null;
+      remoteAudioRef.current.volume = 0.8;
     }
 
     const closingCallId = activeCallRef.current?.callId;
@@ -556,6 +658,11 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
       cleanupRef.current();
     };
   }, []);
+
+  // Keep P2P Buddy audio completely off whenever any call session exists
+  useEffect(() => {
+    setBuddyAudioBlockedForCall(Boolean(activeCall));
+  }, [activeCall]);
 
   // Active call heartbeat every 20s
   useEffect(() => {
@@ -711,32 +818,36 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
 
       const remoteStream = new MediaStream();
       remoteStreamRef.current = remoteStream;
-      if (remoteAudioRef.current) {
-        remoteAudioRef.current.srcObject = remoteStream;
-      }
 
       pc.ontrack = (event) => {
-        callLog('caller', 'Remote audio track received', event.streams);
         if (event.track.kind !== 'audio') return;
-        const stream = event.streams?.[0];
-        if (stream) {
-          remoteStreamRef.current = stream;
-          if (remoteAudioRef.current) {
-            remoteAudioRef.current.srcObject = stream;
-            remoteAudioRef.current.muted = false;
-            void remoteAudioRef.current.play().catch(() => {
-              showToast('Tap anywhere to enable call audio', 'info');
-            });
+        const isLocalEchoTrack = localStreamRef.current
+          ?.getTracks()
+          .some((localTrack) => localTrack.id === event.track.id);
+        if (isLocalEchoTrack) return;
+
+        callLog(params.role, 'Remote audio track received', event.track.id);
+        event.track.enabled = true;
+
+        const incomingStream = event.streams?.[0];
+        let targetStream = remoteStreamRef.current || remoteStream;
+        if (incomingStream) {
+          targetStream = incomingStream;
+          remoteStreamRef.current = incomingStream;
+        } else if (!targetStream.getTracks().some((t) => t.id === event.track.id)) {
+          targetStream.addTrack(event.track);
+        }
+
+        const audioEl = remoteAudioRef.current;
+        if (audioEl) {
+          if (audioEl.srcObject !== targetStream) {
+            audioEl.srcObject = targetStream;
           }
-        } else {
-          remoteStream.addTrack(event.track);
-          if (remoteAudioRef.current) {
-            remoteAudioRef.current.srcObject = remoteStream;
-            remoteAudioRef.current.muted = false;
-            void remoteAudioRef.current.play().catch(() => {
-              showToast('Tap anywhere to enable call audio', 'info');
-            });
-          }
+          audioEl.muted = false;
+          audioEl.volume = activeCallRef.current?.speakerEnabled ? 1.0 : 0.8;
+          void audioEl.play().catch(() => {
+            showToast('Tap anywhere to enable call audio', 'info');
+          });
         }
       };
 
@@ -863,18 +974,20 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
         }
 
         if (state === 'connected' || iceState === 'connected' || iceState === 'completed') {
-          callLog('caller', `Connection established (state=${state}, ice=${iceState})`);
+          callLog(params.role, `Connection established (state=${state}, ice=${iceState})`);
           if (connectingTimeoutRef.current !== null) {
             window.clearTimeout(connectingTimeoutRef.current);
             connectingTimeoutRef.current = null;
           }
+          stopIncomingRingtone();
+          stopOutgoingRingback();
+          suspendNotificationAudio();
+          suspendBuddyAudio();
           setCallAudioMode(true);
           if (disconnectGraceTimerRef.current !== null) {
             window.clearTimeout(disconnectGraceTimerRef.current);
             disconnectGraceTimerRef.current = null;
           }
-          stopIncomingRingtone();
-          stopOutgoingRingback();
           if (ringTimeoutRef.current !== null) {
             window.clearTimeout(ringTimeoutRef.current);
             ringTimeoutRef.current = null;
@@ -887,6 +1000,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
             }
             return { ...prev, state: 'active', answeredAtMs };
           });
+          scheduleRtpHealthCheck(pc, params.callId, params.role);
         } else if (state === 'disconnected' || iceState === 'disconnected') {
           setActiveCall((prev) =>
             prev && prev.callId === params.callId && prev.state === 'active'
@@ -927,6 +1041,11 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
             try {
               pc.restartIce();
               if (params.role === 'caller') {
+                for (const t of pc.getTransceivers()) {
+                  if (t.receiver?.track?.kind === 'audio' || t.sender?.track?.kind === 'audio') {
+                    if (t.direction !== 'sendrecv') t.direction = 'sendrecv';
+                  }
+                }
                 void pc
                   .createOffer({ iceRestart: true })
                   .then(async (restartOffer) => {
@@ -969,7 +1088,14 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
       pcRef.current = pc;
       return pc;
     },
-    [markCallEndedAndCleanup, sendWsEvent, startDurationTicker]
+    [
+      markCallEndedAndCleanup,
+      scheduleRtpHealthCheck,
+      sendWsEvent,
+      setCallAudioMode,
+      showToast,
+      startDurationTicker,
+    ]
   );
 
   // Start outgoing 1-to-1 voice call
@@ -989,11 +1115,18 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
+      stopIncomingRingtone();
+      stopOutgoingRingback();
+      suspendNotificationAudio();
+      suspendBuddyAudio();
+      setCallAudioMode(true);
+
       const vc = await import('../lib/voiceCall.ts');
       let stream: MediaStream;
       try {
         stream = await vc.getUserAudioStream();
       } catch (err) {
+        setCallAudioMode(false);
         const msg =
           err instanceof Error
             ? err.message
@@ -1061,9 +1194,24 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
           peerFirebaseUid: created.calleeFirebaseUid || peer.firebaseUid || null,
         });
 
-        for (const track of stream.getAudioTracks()) {
+        const audioTracks = stream.getAudioTracks();
+        for (const track of audioTracks) {
+          track.enabled = true;
           pc.addTrack(track, stream);
         }
+
+        const callerSender = pc.getSenders().find((s) => s.track && s.track.kind === 'audio');
+        if (!callerSender || !callerSender.track) {
+          throw new Error('Microphone track could not be attached.');
+        }
+        callerSender.track.enabled = true;
+        callerSender.track.onmute = () => {
+          callLog('caller', 'OWN MIC TRACK MUTED');
+        };
+        callerSender.track.onunmute = () => callLog('caller', 'own mic unmuted');
+        callLog('caller', 'Local audio settings', callerSender.track.getSettings?.());
+
+        await ensureSendRecvAudioTransceivers(pc, callerSender.track);
 
         const offer = await pc.createOffer({
           offerToReceiveAudio: true,
@@ -1300,6 +1448,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
     [
       cleanupCallResources,
       createConfiguredPeerConnection,
+      ensureSendRecvAudioTransceivers,
       flushPendingIce,
       handleRemoteIceCandidate,
       markCallEndedAndCleanup,
@@ -1307,6 +1456,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
       platformStatus?.voiceCallsEnabled,
       refreshCallHistory,
       sendWsEvent,
+      setCallAudioMode,
       showToast,
     ]
   );
@@ -1320,17 +1470,21 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
     }
 
     stopIncomingRingtone();
+    suspendNotificationAudio();
+    suspendBuddyAudio();
     void closeNotificationsByTag(`p2p-call-${current.callId}`);
     if (ringTimeoutRef.current !== null) {
       window.clearTimeout(ringTimeoutRef.current);
       ringTimeoutRef.current = null;
     }
 
+    setCallAudioMode(true);
     const vc = await import('../lib/voiceCall.ts');
     let stream: MediaStream;
     try {
       stream = await vc.getUserAudioStream();
     } catch (err) {
+      setCallAudioMode(false);
       showToast(
         err instanceof Error
           ? err.message
@@ -1371,6 +1525,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
       );
 
       for (const track of stream.getAudioTracks()) {
+        track.enabled = true;
         pc.addTrack(track, stream);
       }
 
@@ -1384,33 +1539,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
         showToast('Microphone is muted by the system - check permissions', 'error');
       };
       sender.track.onunmute = () => callLog('callee', 'own mic unmuted');
-      setCallAudioMode(true);
-
-      window.setTimeout(async () => {
-        try {
-          if (pcRef.current && activeCallRef.current?.state === 'active') {
-            const senders = pcRef.current.getSenders();
-            for (const s of senders) {
-              if (s.track && s.track.kind === 'audio' && typeof s.getStats === 'function') {
-                const stats = await s.getStats();
-                let bytesSent = 0;
-                stats.forEach((rep) => {
-                  if (rep.type === 'outbound-rtp' && typeof rep.bytesSent === 'number') {
-                    bytesSent = rep.bytesSent;
-                  }
-                });
-                if (bytesSent === 0) {
-                  callError('callee', 'Outbound audio bytesSent is 0 after 3s');
-                  showToast(
-                    'Microphone se awaaz nahi ja rahi. APK me Settings > Permissions > Microphone check karein.',
-                    'error'
-                  );
-                }
-              }
-            }
-          }
-        } catch {}
-      }, 3000);
+      callLog('callee', 'Local audio settings', sender.track.getSettings?.());
 
       if (
         current.signalingMode === 'firestore' &&
@@ -1488,6 +1617,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
       await pc.setRemoteDescription(new RTCSessionDescription(offer));
       remoteDescSetRef.current = true;
       await flushPendingIce(pc);
+      await ensureSendRecvAudioTransceivers(pc, sender.track);
 
       const icePollTimer = window.setInterval(async () => {
         const curr = activeCallRef.current;
@@ -1618,13 +1748,16 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
       );
     }
   }, [
+    cleanupCallResources,
     createConfiguredPeerConnection,
+    ensureSendRecvAudioTransceivers,
     flushPendingIce,
     handleRemoteIceCandidate,
     markCallEndedAndCleanup,
     notifyConvCallChanged,
     refreshCallHistory,
     sendWsEvent,
+    setCallAudioMode,
     showToast,
     startDurationTicker,
   ]);
@@ -1843,6 +1976,8 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
                   new RTCSessionDescription({ type: 'offer', sdp: payload.sdp })
                 );
                 await flushPendingIce(activePc);
+                const localAudioTrack = localStreamRef.current?.getAudioTracks()?.[0] ?? null;
+                await ensureSendRecvAudioTransceivers(activePc, localAudioTrack);
                 const restartAnswer = await activePc.createAnswer();
                 await activePc.setLocalDescription(restartAnswer);
                 sendWsEvent('call:signal', {
@@ -1972,6 +2107,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
   }, [
     acceptIncomingCall,
     cleanupCallResources,
+    ensureSendRecvAudioTransceivers,
     flushPendingIce,
     handleRemoteIceCandidate,
     notifyConvCallChanged,

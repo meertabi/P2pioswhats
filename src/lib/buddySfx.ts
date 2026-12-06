@@ -1,9 +1,10 @@
 // Lightweight zero-asset Web Audio cute micro-sounds for P2P Buddy – Chitanda
 
 let sharedAudioCtx: AudioContext | null = null;
+let buddyBlockedForCall = false;
 
 function getAudioContext(): AudioContext | null {
-  if (typeof window === 'undefined') return null;
+  if (typeof window === 'undefined' || buddyBlockedForCall) return null;
   const Ctx =
     window.AudioContext ||
     (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
@@ -21,10 +22,41 @@ function getAudioContext(): AudioContext | null {
   return sharedAudioCtx;
 }
 
+export function suspendBuddyAudio(): void {
+  if (!sharedAudioCtx) return;
+  try {
+    if (sharedAudioCtx.state === 'running') {
+      void sharedAudioCtx.suspend().catch(() => {});
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+export function closeBuddyAudio(): void {
+  const ctx = sharedAudioCtx;
+  sharedAudioCtx = null;
+  if (!ctx) return;
+  try {
+    if (ctx.state !== 'closed') {
+      void ctx.close().catch(() => {});
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+export function setBuddyAudioBlockedForCall(blocked: boolean): void {
+  buddyBlockedForCall = blocked;
+  if (blocked) {
+    closeBuddyAudio();
+  }
+}
+
 export type BuddySfxKind = 'tap' | 'pet' | 'jump' | 'drag' | 'secret' | 'score';
 
 export function playBuddySfx(kind: BuddySfxKind, enabled: boolean): void {
-  if (!enabled) return;
+  if (!enabled || buddyBlockedForCall) return;
   const ctx = getAudioContext();
   if (!ctx) return;
 

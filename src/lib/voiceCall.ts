@@ -61,18 +61,34 @@ export async function getUserAudioStream(): Promise<MediaStream> {
   if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
     throw new Error('Microphone access is not supported in this browser.');
   }
+  let stream: MediaStream;
   try {
-    return await navigator.mediaDevices.getUserMedia({
+    stream = await navigator.mediaDevices.getUserMedia({
       audio: {
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
+        echoCancellation: { ideal: true },
+        noiseSuppression: { ideal: true },
+        autoGainControl: { ideal: true },
+        channelCount: { ideal: 1 },
       },
       video: false,
     });
   } catch {
-    return navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+        },
+        video: false,
+      });
+    } catch {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+    }
   }
+  for (const track of stream.getAudioTracks()) {
+    track.enabled = true;
+  }
+  return stream;
 }
 
 export { formatCallDuration } from './callHelpers.ts';

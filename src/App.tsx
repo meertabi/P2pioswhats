@@ -93,8 +93,24 @@ function hasLoggedInSessionHint(): boolean {
   }
 }
 
+const SPLASH_IMAGE_URL = '/assets/aistudio/file_0000000074a48211a5d7bb8a177e724c_74eb6858.png';
+
+function SplashScreen() {
+  return (
+    <div className="fixed inset-0 z-50 bg-black flex items-center justify-center pt-safe pb-safe pl-safe pr-safe select-none">
+      <img
+        src={SPLASH_IMAGE_URL}
+        alt="p2p chats"
+        draggable={false}
+        className="w-full h-full object-contain pointer-events-none select-none"
+      />
+    </div>
+  );
+}
+
 function AppRouter() {
   const { user, initializing, platformStatus } = useAuth();
+  const { activeCall } = useCalls();
   const [navSnap, setNavSnap] = useState<NavigationSnapshot>(() => initNavigation());
 
   useEffect(() => {
@@ -103,6 +119,35 @@ function AppRouter() {
       setNavSnap(snap);
     });
   }, []);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const bootSplash = document.getElementById('p2p-boot-splash');
+    if (!bootSplash) return;
+
+    const params = new URLSearchParams(window.location.search);
+    const hasCallIntent = Boolean(params.get('callId') || params.get('callAction') || activeCall);
+    if (initializing && !hasCallIntent) return;
+
+    const bootAt =
+      (window as unknown as { __p2pBootAt?: number }).__p2pBootAt || Date.now();
+    const minVisibleMs = hasCallIntent ? 0 : 800;
+    const waitMs = Math.max(0, minVisibleMs - (Date.now() - bootAt));
+
+    let removeTimer: number | null = null;
+    const fadeTimer = window.setTimeout(() => {
+      bootSplash.style.opacity = '0';
+      bootSplash.style.pointerEvents = 'none';
+      removeTimer = window.setTimeout(() => {
+        bootSplash.remove();
+      }, 260);
+    }, waitMs);
+
+    return () => {
+      window.clearTimeout(fadeTimer);
+      if (removeTimer !== null) window.clearTimeout(removeTimer);
+    };
+  }, [activeCall, initializing]);
 
   const navigate = useCallback((nextPath: string, opts?: AppNavigateOptions) => {
     if (opts?.resetStack) {
@@ -189,12 +234,7 @@ function AppRouter() {
 
     if (isRootRoute) {
       if (initializing && !user && (isStandalonePWA() || hasLoggedInSessionHint())) {
-        return (
-          <div className="min-h-[100dvh] flex flex-col items-center justify-center bg-[#F8FAFC] dark:bg-[#0B141A] text-slate-600 dark:text-slate-300 gap-3">
-            <div className="w-8 h-8 rounded-full border-2 border-[#00A884] border-t-transparent animate-spin" />
-            <p className="text-sm font-medium">Restoring your encrypted session...</p>
-          </div>
-        );
+        return <SplashScreen />;
       }
       if (user) {
         return (
@@ -209,12 +249,7 @@ function AppRouter() {
     }
 
     if (initializing && !user) {
-      return (
-        <div className="min-h-[100dvh] flex flex-col items-center justify-center bg-[#F8FAFC] dark:bg-[#0B141A] text-slate-600 dark:text-slate-300 gap-3">
-          <div className="w-8 h-8 rounded-full border-2 border-[#00A884] border-t-transparent animate-spin" />
-          <p className="text-sm font-medium">Restoring your encrypted session...</p>
-        </div>
-      );
+      return <SplashScreen />;
     }
 
     if (pathname === '/register') {

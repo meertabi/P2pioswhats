@@ -6124,23 +6124,24 @@ export function ChatWorkspace({
         <SaleCalculator onClose={() => setSaleCalculatorOpen(false)} />
       )}
 
-      <P2PBuddyChitanda
-        adminEnabled={buddyFeatureEnabled}
-        suspended={Boolean(
-          activeCall ||
+      {!activeCall && (
+        <P2PBuddyChitanda
+          adminEnabled={buddyFeatureEnabled}
+          suspended={Boolean(
             newChatOpen ||
-            settingsSheetOpen ||
-            contactInfoConv ||
-            moreSheetConv ||
-            contextMenuConv ||
-            mediaModalOpen ||
-            safetyModalOpen ||
-            clearScopeTarget ||
-            lockModalState.open
-        )}
-      />
+              settingsSheetOpen ||
+              contactInfoConv ||
+              moreSheetConv ||
+              contextMenuConv ||
+              mediaModalOpen ||
+              safetyModalOpen ||
+              clearScopeTarget ||
+              lockModalState.open
+          )}
+        />
+      )}
 
-      {buddyFeatureEnabled && buddyPrefs.enabled && buddyPrefs.hidden && !activeConversationId && (
+      {!activeCall && buddyFeatureEnabled && buddyPrefs.enabled && buddyPrefs.hidden && !activeConversationId && (
         <button
           type="button"
           onClick={() => setBuddyHidden(false)}
