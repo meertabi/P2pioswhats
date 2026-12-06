@@ -324,7 +324,7 @@ export function UserProfilePage({
 
             {/* Personal Invite Link (Self only) */}
             {isSelf && inviteUrl && (
-              <div className="rounded-2xl bg-white dark:bg-[#1C1C1E] border border-black/[0.05] dark:border-white/[0.08] p-4 space-y-2.5">
+              <div className="rounded-2xl bg-white dark:bg-[#1C1C1E] border border-black/[0.05] dark:border-white/[0.08] p-4 space-y-3">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-semibold text-slate-700 dark:text-zinc-200">
                     Personal 1-to-1 Invite Link
@@ -332,23 +332,23 @@ export function UserProfilePage({
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => handleCopy(inviteUrl, 'Invite link copied.')}
-                      className="px-3 py-1.5 text-xs font-semibold rounded-full bg-[#21C063] text-white inline-flex items-center gap-1"
+                      onClick={() => void handleCopy(inviteUrl, 'Invite link copied.')}
+                      className="px-3 py-1.5 text-xs font-semibold rounded-full bg-[#21C063] hover:bg-[#1DA855] text-white inline-flex items-center gap-1 active:scale-95 transition-transform"
                     >
                       <Copy className="w-3 h-3" />
                       Copy
                     </button>
                     <button
                       type="button"
-                      onClick={handleRegenerateInvite}
-                      className="px-3 py-1.5 text-xs font-medium rounded-full ios-glass-btn text-slate-700 dark:text-zinc-200 inline-flex items-center gap-1"
+                      onClick={() => void handleRegenerateInvite()}
+                      className="px-3 py-1.5 text-xs font-medium rounded-full ios-glass-btn text-slate-700 dark:text-zinc-200 inline-flex items-center gap-1 active:scale-95 transition-transform"
                     >
                       <RefreshCw className="w-3 h-3" />
                       Reset
                     </button>
                   </div>
                 </div>
-                <p className="font-mono text-xs text-slate-500 dark:text-zinc-400 break-all">
+                <p className="font-mono text-xs text-slate-600 dark:text-zinc-300 break-all rounded-xl bg-[#F2F2F7] dark:bg-[#2C2C2E] px-3 py-2.5">
                   {inviteUrl}
                 </p>
               </div>

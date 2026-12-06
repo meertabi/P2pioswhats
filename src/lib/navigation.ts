@@ -28,6 +28,69 @@ let pendingOverlayBackSteps = 0;
 let backFlushScheduled = false;
 let ignoredExpectedPopCount = 0;
 
+// Root double-back-to-exit state
+const ROOT_BACK_EXIT_WINDOW_MS = 2000;
+let rootBackWarningHandler: (() => void) | null = null;
+let lastRootBackAt = 0;
+let trapArmed = false;
+let rearmTrapTimer: number | null = null;
+
+export function setRootBackWarningHandler(handler: (() => void) | null): void {
+  rootBackWarningHandler = handler;
+}
+
+function isAtRootDepth(): boolean {
+  return activeOverlays.length === 0 && currentIdx === 0 && pendingResetTarget === null;
+}
+
+function hasBrowserUserActivation(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const navWithActivation = navigator as Navigator & {
+    userActivation?: { hasBeenActive?: boolean };
+  };
+  return Boolean(navWithActivation.userActivation?.hasBeenActive);
+}
+
+function armRootBackTrap(): void {
+  if (typeof window === 'undefined' || trapArmed || !isAtRootDepth()) return;
+  if (lastRootBackAt > 0 && Date.now() - lastRootBackAt < ROOT_BACK_EXIT_WINDOW_MS) return;
+  if (!hasBrowserUserActivation()) return;
+  try {
+    const currentUrl = navStack[0] || readBrowserPath();
+    window.history.pushState({ p2pNavTrap: true }, '', currentUrl);
+    trapArmed = true;
+  } catch {
+    // Ignore restricted history API calls
+  }
+}
+
+function scheduleArmRootBackTrap(): void {
+  if (typeof window === 'undefined') return;
+  queueMicrotask(() => {
+    armRootBackTrap();
+  });
+}
+
+function triggerRootBackWarning(): void {
+  lastRootBackAt = Date.now();
+  if (rearmTrapTimer !== null && typeof window !== 'undefined') {
+    window.clearTimeout(rearmTrapTimer);
+    rearmTrapTimer = null;
+  }
+  if (typeof window !== 'undefined') {
+    rearmTrapTimer = window.setTimeout(() => {
+      rearmTrapTimer = null;
+      lastRootBackAt = 0;
+      armRootBackTrap();
+    }, ROOT_BACK_EXIT_WINDOW_MS + 120);
+  }
+  try {
+    rootBackWarningHandler?.();
+  } catch {
+    // Ignore callback errors
+  }
+}
+
 export function normalizeAppPath(rawPath: string): string {
   const trimmed = (rawPath || '/').trim() || '/';
   const qIndex = trimmed.indexOf('?');
@@ -159,11 +222,14 @@ function handlePopState(event: PopStateEvent): void {
     pendingResetTarget = null;
     pendingOverlayBackSteps = 0;
     ignoredExpectedPopCount = 0;
+    trapArmed = false;
+    lastRootBackAt = 0;
     closeRemovedOverlays([]);
     currentIdx = 0;
     navStack = [target];
     writeHistoryState('replace', 0, navStack, target, []);
     notifyListeners();
+    scheduleArmRootBackTrap();
     return;
   }
 
@@ -172,6 +238,7 @@ function handlePopState(event: PopStateEvent): void {
   // Skip pop events triggered cleanly by UI X/close buttons calling popOverlay()
   if (ignoredExpectedPopCount > 0) {
     ignoredExpectedPopCount -= 1;
+    trapArmed = false;
     if (isValidNavState(state)) {
       const restoredIdx = Math.max(0, Math.min(state.idx, state.stack.length - 1));
       currentIdx = restoredIdx;
@@ -181,8 +248,26 @@ function handlePopState(event: PopStateEvent): void {
       writeHistoryState('replace', currentIdx, navStack, browserPath, activeOverlays);
       notifyListeners();
     }
+    if (isAtRootDepth()) {
+      scheduleArmRootBackTrap();
+    }
     return;
   }
+
+  // First hardware/browser Back press at root popped our armed trap sentinel -> warn once instead of exiting
+  if (
+    trapArmed &&
+    isAtRootDepth() &&
+    isValidNavState(state) &&
+    state.idx === 0 &&
+    (!state.overlays || state.overlays.length === 0)
+  ) {
+    trapArmed = false;
+    triggerRootBackWarning();
+    return;
+  }
+
+  trapArmed = false;
 
   if (isValidNavState(state)) {
     const restoredIdx = Math.max(0, Math.min(state.idx, state.stack.length - 1));
@@ -197,6 +282,9 @@ function handlePopState(event: PopStateEvent): void {
         writeHistoryState('replace', currentIdx, navStack, browserPath, activeOverlays);
       }
       notifyListeners();
+      if (isAtRootDepth()) {
+        scheduleArmRootBackTrap();
+      }
       return;
     }
   }
@@ -207,6 +295,7 @@ function handlePopState(event: PopStateEvent): void {
   navStack = [browserPath];
   writeHistoryState('replace', 0, navStack, browserPath, []);
   notifyListeners();
+  scheduleArmRootBackTrap();
 }
 
 export function initNavigation(): NavigationSnapshot {
@@ -229,6 +318,8 @@ export function initNavigation(): NavigationSnapshot {
     }
 
     window.addEventListener('popstate', handlePopState);
+    window.addEventListener('pointerdown', armRootBackTrap, { passive: true, capture: true });
+    window.addEventListener('keydown', armRootBackTrap, { passive: true, capture: true });
   }
   return buildSnapshot();
 }
@@ -266,8 +357,16 @@ export function pushOverlay(overlayId: string, onClose: () => void): void {
   if (pendingOverlayBackSteps > 0) {
     pendingOverlayBackSteps -= 1;
     if (pendingOverlayBackSteps === 0) {
+      trapArmed = false;
       writeHistoryState('replace', currentIdx, navStack, currentUrl, activeOverlays);
     }
+    return;
+  }
+
+  // Reuse armed root trap slot so Back from the overlay pops directly back to root
+  if (trapArmed) {
+    trapArmed = false;
+    writeHistoryState('replace', currentIdx, navStack, currentUrl, activeOverlays);
     return;
   }
 
@@ -306,7 +405,8 @@ export function navigateTo(
   pendingOverlayBackSteps = 0;
 
   if (nextPath === currentPath) {
-    if (prevOverlayCount > 0) {
+    if (prevOverlayCount > 0 || trapArmed) {
+      trapArmed = false;
       writeHistoryState('replace', currentIdx, navStack, nextPath, []);
     }
     return;
@@ -314,11 +414,13 @@ export function navigateTo(
 
   // If navigating straight back to the immediate previous screen, pop cleanly
   if (!options?.replace && prevOverlayCount === 0 && currentIdx > 0 && navStack[currentIdx - 1] === nextPath) {
+    trapArmed = false;
     window.history.back();
     return;
   }
 
   if (options?.replace) {
+    trapArmed = false;
     const nextStack = navStack.slice(0, currentIdx + 1);
     nextStack[currentIdx] = nextPath;
     navStack = nextStack;
@@ -337,8 +439,10 @@ export function navigateTo(
   navStack = [...truncated, nextPath];
   currentIdx = navStack.length - 1;
 
-  // Replace top slot if transitioning directly from an open overlay (e.g. clicking Find Users inside New Chat)
-  writeHistoryState(prevOverlayCount === 1 ? 'replace' : 'push', currentIdx, navStack, nextPath, []);
+  // Replace top slot if transitioning directly from an open overlay or armed root trap
+  const shouldReplaceSlot = prevOverlayCount === 1 || trapArmed;
+  trapArmed = false;
+  writeHistoryState(shouldReplaceSlot ? 'replace' : 'push', currentIdx, navStack, nextPath, []);
   notifyListeners();
   if (options?.scrollTop !== false) {
     window.scrollTo({ top: 0, behavior: 'auto' });
@@ -350,6 +454,7 @@ export function goBack(fallbackPath = '/chats'): void {
   initNavigation();
 
   if (activeOverlays.length > 0 || currentIdx > 0) {
+    trapArmed = false;
     window.history.back();
     return;
   }
@@ -361,6 +466,40 @@ export function goBack(fallbackPath = '/chats'): void {
   }
 }
 
+export function handleNativeBack(onExitApp?: () => void): void {
+  if (typeof window === 'undefined') return;
+  initNavigation();
+
+  if (activeOverlays.length > 0 || currentIdx > 0) {
+    trapArmed = false;
+    window.history.back();
+    return;
+  }
+
+  const now = Date.now();
+  if (lastRootBackAt > 0 && now - lastRootBackAt <= ROOT_BACK_EXIT_WINDOW_MS) {
+    lastRootBackAt = 0;
+    if (rearmTrapTimer !== null) {
+      window.clearTimeout(rearmTrapTimer);
+      rearmTrapTimer = null;
+    }
+    if (onExitApp) {
+      trapArmed = false;
+      onExitApp();
+      return;
+    }
+    if (trapArmed) {
+      trapArmed = false;
+      window.history.go(-2);
+      return;
+    }
+    window.history.back();
+    return;
+  }
+
+  triggerRootBackWarning();
+}
+
 export function resetNavigation(rawTargetPath: string): void {
   if (typeof window === 'undefined') return;
   initNavigation();
@@ -370,10 +509,12 @@ export function resetNavigation(rawTargetPath: string): void {
     return;
   }
 
-  const depth = currentIdx + activeOverlays.length;
+  const depth = currentIdx + activeOverlays.length + (trapArmed ? 1 : 0);
   activeOverlays = [];
   overlayClosers.clear();
   pendingOverlayBackSteps = 0;
+  trapArmed = false;
+  lastRootBackAt = 0;
 
   if (depth <= 0) {
     pendingResetTarget = null;
@@ -382,6 +523,7 @@ export function resetNavigation(rawTargetPath: string): void {
     writeHistoryState('replace', 0, navStack, targetPath, []);
     notifyListeners();
     window.scrollTo({ top: 0, behavior: 'auto' });
+    scheduleArmRootBackTrap();
     return;
   }
 
@@ -402,10 +544,11 @@ export function popToOrNavigate(rawTargetPath: string): void {
 
   for (let i = currentIdx - 1; i >= 0; i--) {
     if (navStack[i] === targetPath) {
-      const stepsBack = currentIdx - i + activeOverlays.length;
+      const stepsBack = currentIdx - i + activeOverlays.length + (trapArmed ? 1 : 0);
       activeOverlays = [];
       overlayClosers.clear();
       pendingOverlayBackSteps = 0;
+      trapArmed = false;
       window.history.go(-stepsBack);
       return;
     }

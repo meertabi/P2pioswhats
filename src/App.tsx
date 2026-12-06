@@ -5,7 +5,7 @@
 
 import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { ThemeProvider } from './context/ThemeContext.tsx';
-import { ToastProvider } from './context/ToastContext.tsx';
+import { ToastProvider, useToast } from './context/ToastContext.tsx';
 import { AuthProvider, useAuth } from './context/AuthContext.tsx';
 import { CallProvider, useCalls } from './context/CallContext.tsx';
 import { OfflineIndicator } from './components/OfflineIndicator.tsx';
@@ -16,10 +16,11 @@ import {
   navigateTo,
   popToOrNavigate,
   resetNavigation,
+  setRootBackWarningHandler,
   subscribeNavigation,
   type NavigationSnapshot,
 } from './lib/navigation.ts';
-import { initNativeAndroidBridge } from './lib/nativeAndroid.ts';
+import { initNativeAndroidBridge, isNativeAndroid } from './lib/nativeAndroid.ts';
 
 const ChatWorkspace = lazy(() =>
   import('./components/ChatWorkspace.tsx').then((m) => ({ default: m.ChatWorkspace }))
@@ -93,6 +94,14 @@ function hasLoggedInSessionHint(): boolean {
   }
 }
 
+if (typeof window !== 'undefined') {
+  if (hasLoggedInSessionHint()) {
+    void import('./components/ChatWorkspace.tsx');
+  } else {
+    void import('./pages/LandingPage.tsx');
+  }
+}
+
 const SPLASH_IMAGE_URL = '/assets/aistudio/file_0000000074a48211a5d7bb8a177e724c_74eb6858.png';
 
 function SplashScreen() {
@@ -108,10 +117,43 @@ function SplashScreen() {
   );
 }
 
+function RouteReadySignal({
+  readyToCommit,
+  onReady,
+}: {
+  readyToCommit: boolean;
+  onReady: () => void;
+}) {
+  useEffect(() => {
+    if (readyToCommit) {
+      onReady();
+    }
+  }, [readyToCommit, onReady]);
+  return null;
+}
+
 function AppRouter() {
   const { user, initializing, platformStatus } = useAuth();
   const { activeCall } = useCalls();
+  const { showToast } = useToast();
   const [navSnap, setNavSnap] = useState<NavigationSnapshot>(() => initNavigation());
+  const [bootSplashMounted, setBootSplashMounted] = useState<boolean>(() =>
+    typeof document !== 'undefined' ? Boolean(document.getElementById('p2p-boot-splash')) : false
+  );
+  const [routeReady, setRouteReady] = useState(false);
+
+  const handleRouteReady = useCallback(() => {
+    setRouteReady(true);
+  }, []);
+
+  useEffect(() => {
+    setRootBackWarningHandler(() => {
+      showToast('Press back again to exit', 'info');
+    });
+    return () => {
+      setRootBackWarningHandler(null);
+    };
+  }, [showToast]);
 
   useEffect(() => {
     setNavSnap(getNavigationState());
@@ -123,31 +165,43 @@ function AppRouter() {
   useEffect(() => {
     if (typeof document === 'undefined') return;
     const bootSplash = document.getElementById('p2p-boot-splash');
-    if (!bootSplash) return;
+    if (!bootSplash) {
+      setBootSplashMounted(false);
+      return;
+    }
 
     const params = new URLSearchParams(window.location.search);
     const hasCallIntent = Boolean(params.get('callId') || params.get('callAction') || activeCall);
-    if (initializing && !hasCallIntent) return;
+    if ((initializing || !routeReady) && !hasCallIntent) return;
 
     const bootAt =
       (window as unknown as { __p2pBootAt?: number }).__p2pBootAt || Date.now();
-    const minVisibleMs = hasCallIntent ? 0 : 800;
+    const minVisibleMs = hasCallIntent || isNativeAndroid() ? 0 : 250;
     const waitMs = Math.max(0, minVisibleMs - (Date.now() - bootAt));
 
+    let raf1 = 0;
+    let raf2 = 0;
     let removeTimer: number | null = null;
     const fadeTimer = window.setTimeout(() => {
-      bootSplash.style.opacity = '0';
-      bootSplash.style.pointerEvents = 'none';
-      removeTimer = window.setTimeout(() => {
-        bootSplash.remove();
-      }, 260);
+      raf1 = window.requestAnimationFrame(() => {
+        raf2 = window.requestAnimationFrame(() => {
+          bootSplash.style.opacity = '0';
+          bootSplash.style.pointerEvents = 'none';
+          removeTimer = window.setTimeout(() => {
+            bootSplash.remove();
+            setBootSplashMounted(false);
+          }, 340);
+        });
+      });
     }, waitMs);
 
     return () => {
       window.clearTimeout(fadeTimer);
+      if (raf1) window.cancelAnimationFrame(raf1);
+      if (raf2) window.cancelAnimationFrame(raf2);
       if (removeTimer !== null) window.clearTimeout(removeTimer);
     };
-  }, [activeCall, initializing]);
+  }, [activeCall, initializing, routeReady]);
 
   const navigate = useCallback((nextPath: string, opts?: AppNavigateOptions) => {
     if (opts?.resetStack) {
@@ -234,7 +288,7 @@ function AppRouter() {
 
     if (isRootRoute) {
       if (initializing && !user && (isStandalonePWA() || hasLoggedInSessionHint())) {
-        return <SplashScreen />;
+        return bootSplashMounted ? null : <SplashScreen />;
       }
       if (user) {
         return (
@@ -249,7 +303,7 @@ function AppRouter() {
     }
 
     if (initializing && !user) {
-      return <SplashScreen />;
+      return bootSplashMounted ? null : <SplashScreen />;
     }
 
     if (pathname === '/register') {
@@ -412,12 +466,15 @@ function AppRouter() {
       )}
       <Suspense
         fallback={
-          <div className="min-h-[100dvh] flex flex-col items-center justify-center bg-[#F8FAFC] dark:bg-[#0B141A] text-slate-600 dark:text-slate-300 gap-3">
-            <div className="w-7 h-7 rounded-full border-2 border-[#00A884] border-t-transparent animate-spin" />
-          </div>
+          bootSplashMounted ? null : (
+            <div className="min-h-[100dvh] flex flex-col items-center justify-center bg-[#F2F2F7] dark:bg-black text-slate-600 dark:text-zinc-300 gap-3">
+              <div className="w-7 h-7 rounded-full border-2 border-[#21C063] border-t-transparent animate-spin" />
+            </div>
+          )
         }
       >
         {renderPage()}
+        <RouteReadySignal readyToCommit={!initializing} onReady={handleRouteReady} />
       </Suspense>
       <OfflineIndicator />
     </>

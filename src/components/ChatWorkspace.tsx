@@ -235,7 +235,18 @@ export function ChatWorkspace({
     () => typeof navigator !== 'undefined' && !navigator.onLine
   );
   const [convSearch, setConvSearch] = useState('');
-  const [sidebarTab, setSidebarTabState] = useState<SidebarTabId>('chats');
+  const [sidebarTab, setSidebarTabState] = useState<SidebarTabId>(() => {
+    if (typeof window === 'undefined') return 'chats';
+    try {
+      const saved = window.sessionStorage.getItem('p2p_sidebar_tab');
+      if (saved === 'chats' || saved === 'calls' || saved === 'translate' || saved === 'you') {
+        return saved;
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+    return 'chats';
+  });
   const [tabDirection, setTabDirection] = useState<number>(1);
   const [inArchivedView, setInArchivedView] = useState(false);
   const [inProfileEditView, setInProfileEditView] = useState(false);
@@ -362,7 +373,6 @@ export function ChatWorkspace({
     setSelectChatsMode(false);
     setSelectedConvIds(new Set());
   });
-  useBackHandler('cw-sidebar-tab', sidebarTab !== 'chats', () => setSidebarTab('chats'));
   useBackHandler('cw-profile-edit', sidebarTab === 'you' && inProfileEditView, () =>
     setInProfileEditView(false)
   );
@@ -2639,6 +2649,11 @@ export function ChatWorkspace({
         setInProfileEditView(false);
       }
       setSidebarTabState(next);
+      try {
+        window.sessionStorage.setItem('p2p_sidebar_tab', next);
+      } catch {
+        // Ignore storage errors
+      }
       if (next === 'calls') {
         markCallsSeen();
         void refreshCallHistory();

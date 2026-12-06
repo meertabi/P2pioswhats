@@ -53,11 +53,11 @@
       })();
     </script>
   </head>
-  <body class="bg-white text-slate-900 dark:bg-[#0B141A] dark:text-slate-100 antialiased selection:bg-emerald-500/20 selection:text-emerald-900 dark:selection:text-emerald-100">
+  <body class="bg-white text-slate-900 dark:bg-black dark:text-white antialiased selection:bg-emerald-500/20 selection:text-emerald-900 dark:selection:text-emerald-100">
     <div
       id="p2p-boot-splash"
       aria-hidden="true"
-      style="position:fixed;inset:0;z-index:99999;background:#000000;display:flex;align-items:center;justify-content:center;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);transition:opacity 240ms ease-out;"
+      style="position:fixed;inset:0;z-index:99999;background:#000000;display:flex;align-items:center;justify-content:center;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);will-change:opacity;transition:opacity 320ms cubic-bezier(0.22, 1, 0.36, 1);"
     >
       <img
         src="/assets/aistudio/file_0000000074a48211a5d7bb8a177e724c_74eb6858.png"
@@ -71,9 +71,9 @@
         if (s) {
           s.style.opacity = '0';
           s.style.pointerEvents = 'none';
-          window.setTimeout(function() { if (s && s.parentNode) s.parentNode.removeChild(s); }, 260);
+          window.setTimeout(function() { if (s && s.parentNode) s.parentNode.removeChild(s); }, 340);
         }
-      }, 5000);
+      }, 4500);
     </script>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>

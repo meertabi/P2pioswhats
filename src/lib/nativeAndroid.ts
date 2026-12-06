@@ -1,4 +1,5 @@
 import { getAuthToken } from './api.ts';
+import { handleNativeBack } from './navigation.ts';
 
 export interface P2PNativeBridge {
   isNativeApp?: () => string;
@@ -10,6 +11,7 @@ export interface P2PNativeBridge {
   shouldAutoSpeaker?: () => boolean;
   micCheck?: () => string;
   requestPersistentStorage?: () => void;
+  exitApp?: () => void;
 }
 
 export interface NativeAndroidEventDetail {
@@ -155,7 +157,11 @@ export function initNativeAndroidBridge({
         }
         break;
       case 'back':
-        window.history.back();
+        handleNativeBack(
+          typeof window.P2PNative?.exitApp === 'function'
+            ? () => window.P2PNative?.exitApp?.()
+            : undefined
+        );
         break;
       default:
         break;

@@ -54,7 +54,7 @@ export function PWAInstallButton({
         <button
           type="button"
           onClick={handleClick}
-          className="w-full px-4 py-2.5 flex items-center gap-3 hover:bg-slate-100 dark:hover:bg-slate-700/60 text-left text-[#008069] dark:text-emerald-300 font-medium"
+          className="w-full px-4 py-3 flex items-center gap-3 hover:bg-black/[0.02] dark:hover:bg-white/[0.04] text-left text-[#1DA855] dark:text-[#25D366] font-medium min-h-[48px]"
         >
           <Download className="w-4 h-4" />
           Install App (Home Screen)
@@ -65,7 +65,7 @@ export function PWAInstallButton({
         <button
           type="button"
           onClick={handleClick}
-          className="px-4 py-2.5 rounded-xl bg-[#00A884] hover:bg-[#008f70] text-white text-xs font-semibold inline-flex items-center gap-2 min-h-[40px]"
+          className="px-4 py-2 rounded-full bg-[#21C063] hover:bg-[#1DA855] text-white text-xs font-semibold inline-flex items-center gap-2 min-h-[40px] active:scale-95 transition-transform"
         >
           <Smartphone className="w-4 h-4" />
           {canNativeInstall ? 'Install p2p chats App' : 'How to Install App'}

@@ -982,6 +982,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setLoggedInHint(false);
     try {
       localStorage.setItem('p2p_explicit_logout', '1');
+      window.sessionStorage.removeItem('p2p_sidebar_tab');
     } catch {
       // Ignore
     }
