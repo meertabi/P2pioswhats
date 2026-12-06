@@ -182,6 +182,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
   const firestoreHandledOfferIdsRef = useRef<Set<string>>(new Set());
   const convCallListenersRef = useRef<Set<(conversationId: string) => void>>(new Set());
   const endingCallPromiseRef = useRef<Promise<void> | null>(null);
+  const acceptingCallIdRef = useRef<string | null>(null);
   const pendingAutoAcceptCallIdRef = useRef<string | null>(null);
   const pendingNotifIntentRef = useRef<{
     callId: string | null;
@@ -584,6 +585,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
     clearTimersAndSignaling();
     setCallAudioMode(false);
     setBuddyAudioBlockedForCall(false);
+    acceptingCallIdRef.current = null;
     rtpStatsCheckedRef.current = false;
     iceRestartAttemptedRef.current = false;
     pendingIceCandidatesRef.current = [];
@@ -847,6 +849,11 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
           audioEl.volume = activeCallRef.current?.speakerEnabled ? 1.0 : 0.8;
           void audioEl.play().catch(() => {
             showToast('Tap anywhere to enable call audio', 'info');
+            const retry = () => {
+              void remoteAudioRef.current?.play().catch(() => {});
+            };
+            document.addEventListener('pointerdown', retry, { once: true, capture: true });
+            document.addEventListener('keydown', retry, { once: true, capture: true });
           });
         }
       };
@@ -1000,6 +1007,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
             }
             return { ...prev, state: 'active', answeredAtMs };
           });
+          void remoteAudioRef.current?.play().catch(() => {});
           scheduleRtpHealthCheck(pc, params.callId, params.role);
         } else if (state === 'disconnected' || iceState === 'disconnected') {
           setActiveCall((prev) =>
@@ -1145,6 +1153,11 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
       const provisionalFsCallId = useFirestore ? crypto.randomUUID() : null;
       const provisionalSignalingMode: CallSignalingMode = useFirestore ? 'firestore' : 'websocket';
 
+      let autoSpeaker = false;
+      try {
+        autoSpeaker = window.P2PNative?.shouldAutoSpeaker?.() === true;
+      } catch {}
+
       setActiveCall({
         callId: 'pending',
         conversationId,
@@ -1158,7 +1171,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
         relayMode: iceInfo.relayMode,
         hasTurnRelay: iceInfo.hasTurnRelay,
         muted: false,
-        speakerEnabled: false,
+        speakerEnabled: autoSpeaker,
         durationSeconds: 0,
         answeredAtMs: null,
       });
@@ -1239,7 +1252,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
           relayMode: iceInfo.relayMode,
           hasTurnRelay: iceInfo.hasTurnRelay,
           muted: false,
-          speakerEnabled: false,
+          speakerEnabled: autoSpeaker,
           durationSeconds: 0,
           answeredAtMs: null,
         };
@@ -1468,6 +1481,9 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
     if (!current || !me || current.direction !== 'incoming' || current.state !== 'incoming') {
       return;
     }
+    if (acceptingCallIdRef.current === current.callId) return;
+    acceptingCallIdRef.current = current.callId;
+    activeCallRef.current = { ...current, state: 'connecting' };
 
     stopIncomingRingtone();
     suspendNotificationAudio();
@@ -1484,6 +1500,8 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
     try {
       stream = await vc.getUserAudioStream();
     } catch (err) {
+      acceptingCallIdRef.current = null;
+      activeCallRef.current = current;
       setCallAudioMode(false);
       showToast(
         err instanceof Error
@@ -1811,7 +1829,13 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
       setSinkId?: (id: string) => Promise<void>;
     }) | null;
 
-    if (audioEl && typeof audioEl.setSinkId === 'function' && navigator.mediaDevices?.enumerateDevices) {
+    if (typeof window.P2PNative?.setSpeaker === 'function') {
+      try {
+        window.P2PNative.setSpeaker(nextSpeaker);
+      } catch {
+        // Ignore native speaker routing error
+      }
+    } else if (audioEl && typeof audioEl.setSinkId === 'function' && navigator.mediaDevices?.enumerateDevices) {
       try {
         const devices = await navigator.mediaDevices.enumerateDevices();
         const outputs = devices.filter((d) => d.kind === 'audiooutput');
@@ -1870,6 +1894,11 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
           pendingIceCandidatesRef.current = [];
           remoteDescSetRef.current = false;
 
+          let autoSpeaker = false;
+          try {
+            autoSpeaker = window.P2PNative?.shouldAutoSpeaker?.() === true;
+          } catch {}
+
           const incomingSession: ActiveCallSession = {
             callId: call.id,
             conversationId: call.conversationId,
@@ -1883,7 +1912,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
             relayMode: 'stun-only',
             hasTurnRelay: false,
             muted: false,
-            speakerEnabled: false,
+            speakerEnabled: autoSpeaker,
             durationSeconds: 0,
             answeredAtMs: null,
           };
@@ -2164,6 +2193,11 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
           }
 
           if (!activeCallRef.current) {
+            let autoSpeaker = false;
+            try {
+              autoSpeaker = window.P2PNative?.shouldAutoSpeaker?.() === true;
+            } catch {}
+
             const incomingSession: ActiveCallSession = {
               callId: call.id,
               conversationId: call.conversationId,
@@ -2177,7 +2211,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
               relayMode: 'stun-only',
               hasTurnRelay: false,
               muted: false,
-              speakerEnabled: false,
+              speakerEnabled: autoSpeaker,
               durationSeconds: 0,
               answeredAtMs: null,
             };
@@ -2400,8 +2434,13 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
       }}
     >
       {children}
-      {/* Hidden audio element for remote WebRTC voice stream */}
-      <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />
+      {/* Off-screen audio element for remote WebRTC voice stream (avoids display:none WebView quirks) */}
+      <audio
+        ref={remoteAudioRef}
+        autoPlay
+        playsInline
+        style={{ position: 'fixed', width: 1, height: 1, opacity: 0, pointerEvents: 'none', left: -10, top: -10 }}
+      />
     </CallContext.Provider>
   );
 }

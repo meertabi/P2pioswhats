@@ -6,6 +6,8 @@ export interface P2PNativeBridge {
   getVersion?: () => string | null | undefined;
   unregisterPush?: () => void;
   setCallAudioMode?: (active: boolean) => void;
+  setSpeaker?: (on: boolean) => void;
+  shouldAutoSpeaker?: () => boolean;
   micCheck?: () => string;
   requestPersistentStorage?: () => void;
 }
