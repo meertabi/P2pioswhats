@@ -112,9 +112,10 @@ import {
 } from '../lib/offlineStore.ts';
 import { ResumableEncryptedUploader, type ResumableUploadProgress } from '../lib/upload.ts';
 import {
-  readBootConversations,
+  readCachedConversationsList,
   removeBlockedPeerFromBootCache,
   writeBootConversations,
+  writeCachedConversationsList,
 } from '../lib/shellCache.ts';
 import {
   formatChatTimestamp,
@@ -225,10 +226,13 @@ export function ChatWorkspace({
   const buddyFeatureEnabled = platformStatus?.p2pBuddyEnabled !== false;
 
   const [conversations, setConversations] = useState<ConversationSummary[]>(() =>
-    readBootConversations(user?.id)
+    readCachedConversationsList(user?.id)
   );
   const [loadingConvs, setLoadingConvs] = useState<boolean>(
-    () => readBootConversations(user?.id).length === 0
+    () => readCachedConversationsList(user?.id).length === 0
+  );
+  const [isOffline, setIsOffline] = useState<boolean>(
+    () => typeof navigator !== 'undefined' && !navigator.onLine
   );
   const [convSearch, setConvSearch] = useState('');
   const [sidebarTab, setSidebarTabState] = useState<SidebarTabId>('chats');
@@ -914,15 +918,23 @@ export function ChatWorkspace({
     [identityKeys, user?.id]
   );
 
-  // Instant offline IndexedDB bootstrap before network settles (or when offline)
+  // Instant localStorage + IndexedDB bootstrap before network settles (or when offline)
   useEffect(() => {
     if (!user?.id) return;
+    const localList = readCachedConversationsList(user.id);
+    if (localList.length > 0) {
+      setConversations((prev) => (prev.length === 0 ? localList : prev));
+      setLoadingConvs(false);
+    }
     let cancelled = false;
     void loadCachedConversations(user.id).then(async (cached) => {
       if (cancelled || cached.length === 0) return;
       const hydrated = await hydrateConversationPreviews(cached);
       if (cancelled) return;
-      setConversations((prev) => (prev.length === 0 ? hydrated : prev));
+      setConversations((prev) =>
+        prev.length === 0 || lastConvsLoadedAtRef.current === 0 ? hydrated : prev
+      );
+      writeCachedConversationsList(user.id, hydrated);
       setLoadingConvs(false);
     });
     return () => {
@@ -937,7 +949,7 @@ export function ChatWorkspace({
       lastConvsLoadedAtRef.current = Date.now();
       setConversations(hydrated);
       if (user?.id) {
-        writeBootConversations(user.id, hydrated);
+        writeCachedConversationsList(user.id, hydrated);
         void saveCachedConversations(user.id, hydrated).then(() =>
           enforceOfflineCacheLimits(user.id)
         );
@@ -1143,6 +1155,25 @@ export function ChatWorkspace({
       user?.id,
     ]
   );
+
+  // Online / offline network status sync (re-sync conversations & open chat on reconnect)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onOffline = () => setIsOffline(true);
+    const onOnline = () => {
+      setIsOffline(false);
+      void loadConversations();
+      if (activeConvIdRef.current) {
+        void loadMessages(activeConvIdRef.current, { silent: true });
+      }
+    };
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('online', onOnline);
+    return () => {
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [loadConversations, loadMessages]);
 
   const handleLoadOlderMessages = async () => {
     if (!activeConversationId || loadingOlder || !hasMoreOlder || messages.length === 0) return;
@@ -2380,6 +2411,11 @@ export function ChatWorkspace({
   const handleSendMessage = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeConversation || !identityKeys) return;
+
+    if (isOffline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+      showToast('Offline — messages send nahi honge', 'error');
+      return;
+    }
 
     if (platformStatus?.maintenanceMode) {
       showToast(
@@ -5435,6 +5471,10 @@ export function ChatWorkspace({
                 {platformStatus?.messagingEnabled === false ? (
                   <div className="py-2 px-3 rounded-full ios-glass-pill text-xs text-amber-800 dark:text-amber-300 text-center">
                     Messaging is temporarily paused by the administrator.
+                  </div>
+                ) : isOffline ? (
+                  <div className="py-2.5 px-4 rounded-full ios-glass-pill text-xs font-medium text-amber-700 dark:text-amber-300 text-center flex items-center justify-center gap-2">
+                    <span>Offline — messages send nahi honge</span>
                   </div>
                 ) : (
                   <form onSubmit={handleSendMessage} className="flex items-center gap-2">

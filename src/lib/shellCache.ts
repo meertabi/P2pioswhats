@@ -194,6 +194,43 @@ export function removeBlockedPeerFromBootCache(
   removeBlockedPeerFromShellCache(peerId);
 }
 
+export function readCachedConversationsList(userId?: string | null): ConversationSummary[] {
+  if (!userId || typeof window === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(`p2p_conversations_cache_v1:${userId}`);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed;
+      }
+    }
+  } catch {
+    // Ignore parse error
+  }
+  return readBootConversations(userId);
+}
+
+export function writeCachedConversationsList(
+  userId: string | undefined | null,
+  conversations: ConversationSummary[]
+): void {
+  if (!userId || typeof window === 'undefined') return;
+  try {
+    if (localStorage.getItem('p2p_explicit_logout') === '1') return;
+    const prepared = conversations
+      .filter((c) => c && c.id && c.peer && !c.isBlocked)
+      .slice(0, 100)
+      .map((c) => (c.isLocked ? { ...c, lastMessage: null } : c));
+    localStorage.setItem(
+      `p2p_conversations_cache_v1:${userId}`,
+      JSON.stringify(prepared)
+    );
+  } catch {
+    // Ignore storage quota
+  }
+  writeBootConversations(userId, conversations);
+}
+
 export function clearShellCache(): void {
   if (typeof window === 'undefined') return;
   try {
@@ -203,7 +240,12 @@ export function clearShellCache(): void {
     const toRemove: string[] = [];
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
-      if (k && k.startsWith('p2p_boot_convs_v1_')) {
+      if (
+        k &&
+        (k.startsWith('p2p_boot_convs_v1_') ||
+          k.startsWith('p2p_conversations_cache_v1:') ||
+          k.startsWith('p2p_calls_cache_v1:'))
+      ) {
         toRemove.push(k);
       }
     }

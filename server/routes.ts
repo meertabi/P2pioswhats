@@ -3814,6 +3814,7 @@ export function createApiRouter(): express.Router {
     offer_sdp?: string | null;
     answer_sdp?: string | null;
     caller_ice_json?: string | null;
+    callee_ice_json?: string | null;
     caller_cleared?: number;
     callee_cleared?: number;
     started_at: string;
@@ -3855,7 +3856,7 @@ export function createApiRouter(): express.Router {
     }
     db.prepare(
       `UPDATE call_logs
-       SET status = ?, ended_at = ?, duration_seconds = ?, offer_sdp = NULL, caller_ice_json = NULL, updated_at = ?
+       SET status = ?, ended_at = ?, duration_seconds = ?, offer_sdp = NULL, caller_ice_json = NULL, callee_ice_json = NULL, updated_at = ?
        WHERE id = ? AND status IN ('ringing', 'accepted')`
     ).run(nextStatus, nowIso, durationSeconds, nowIso, row.id);
     void persistCallLogToCloud(row.id).catch(() => {});
@@ -4074,6 +4075,15 @@ export function createApiRouter(): express.Router {
         callerIceCandidates = [];
       }
     }
+    let calleeIceCandidates: unknown[] = [];
+    if (row.caller_id === req.userId! && row.callee_ice_json) {
+      try {
+        const parsed = JSON.parse(row.callee_ice_json);
+        if (Array.isArray(parsed)) calleeIceCandidates = parsed;
+      } catch {
+        calleeIceCandidates = [];
+      }
+    }
 
     res.json({
       call: serializeCallLog(row, req.userId!),
@@ -4086,6 +4096,7 @@ export function createApiRouter(): express.Router {
       offerSdp,
       answerSdp,
       callerIceCandidates,
+      calleeIceCandidates,
       calleeOnline: isUserOnline(row.callee_id),
       calleeHasFirebase: Boolean(peerRow?.firebase_uid),
     });
@@ -4364,9 +4375,10 @@ export function createApiRouter(): express.Router {
 
   router.patch('/calls/:callId', requireAuth, async (req: AuthedRequest, res) => {
     try {
-      const { status, firestoreCallId, signalingMode, answerSdp } = (req.body || {}) as Record<string, unknown>;
+      const { status, firestoreCallId, signalingMode, answerSdp, calleeIceCandidates } =
+        (req.body || {}) as Record<string, unknown>;
       const allowedStatuses = new Set(['accepted', 'rejected', 'missed', 'ended', 'busy', 'failed']);
-      if (typeof status !== 'string' || !allowedStatuses.has(status)) {
+      if (status !== undefined && (typeof status !== 'string' || !allowedStatuses.has(status))) {
         res.status(400).json({ error: 'Invalid call status.' });
         return;
       }
@@ -4387,11 +4399,6 @@ export function createApiRouter(): express.Router {
         return;
       }
 
-      if (row.status === status) {
-        res.json({ call: serializeCallLog(row, req.userId!) });
-        return;
-      }
-
       const terminal = new Set(['rejected', 'missed', 'ended', 'busy', 'failed']);
       if (terminal.has(row.status)) {
         res.status(409).json({
@@ -4401,39 +4408,68 @@ export function createApiRouter(): express.Router {
         return;
       }
 
-      if (status === 'accepted') {
+      const targetStatus = typeof status === 'string' ? status : row.status;
+
+      if (targetStatus === 'accepted') {
         const cfg = getPlatformConfig();
         if (!cfg.voiceCallsEnabled || cfg.maintenanceMode) {
           res.status(403).json({ error: 'Voice calling is currently disabled by the administrator.' });
           return;
         }
-        if (!isCallee || row.status !== 'ringing') {
+        if (!isCallee || (row.status !== 'ringing' && row.status !== 'accepted')) {
           res.status(403).json({ error: 'Only the callee can accept a ringing call.' });
           return;
         }
-      } else if (status === 'rejected' || status === 'busy') {
+      } else if (targetStatus === 'rejected' || targetStatus === 'busy') {
         if (!isCallee || row.status !== 'ringing') {
           res.status(403).json({ error: 'Only the callee can decline a ringing call.' });
           return;
         }
-      } else if (status === 'missed') {
+      } else if (targetStatus === 'missed') {
         if (row.status !== 'ringing') {
           res.status(409).json({ error: 'Only a ringing call can be marked missed.' });
           return;
         }
       }
 
-      const now = new Date().toISOString();
-      const answeredAt = status === 'accepted' ? now : row.answered_at;
-      const endedAt = terminal.has(status) ? now : null;
-      let durationSeconds = Number(row.duration_seconds || 0);
-      if (terminal.has(status) && answeredAt) {
-        const startMs = Date.parse(answeredAt);
-        const endMs = Date.parse(now);
-        if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs) {
-          durationSeconds = Math.max(0, Math.round((endMs - startMs) / 1000));
+      // Merge callee ICE candidates if provided by callee
+      let nextCalleeIce: unknown[] = [];
+      if (row.callee_ice_json) {
+        try {
+          const parsed = JSON.parse(row.callee_ice_json);
+          if (Array.isArray(parsed)) nextCalleeIce = parsed;
+        } catch {
+          nextCalleeIce = [];
         }
       }
+
+      let calleeIceChanged = false;
+      if (isCallee && Array.isArray(calleeIceCandidates)) {
+        const seenKeys = new Set(
+          nextCalleeIce.map((c) => {
+            const item = c as { candidate?: string; sdpMid?: string; sdpMLineIndex?: number };
+            return `${item.candidate || ''}|${item.sdpMid || ''}|${item.sdpMLineIndex ?? ''}`;
+          })
+        );
+        for (const c of calleeIceCandidates) {
+          if (c && typeof c === 'object' && nextCalleeIce.length < 30) {
+            const item = c as { candidate?: string; sdpMid?: string; sdpMLineIndex?: number };
+            const key = `${item.candidate || ''}|${item.sdpMid || ''}|${item.sdpMLineIndex ?? ''}`;
+            if (!seenKeys.has(key)) {
+              seenKeys.add(key);
+              nextCalleeIce.push(c);
+              calleeIceChanged = true;
+            }
+          }
+        }
+      }
+
+      const nextAnswerSdp: string | null =
+        answerSdp && typeof answerSdp === 'object'
+          ? JSON.stringify(answerSdp)
+          : typeof answerSdp === 'string' && answerSdp.trim()
+            ? JSON.stringify({ type: 'answer', sdp: answerSdp })
+            : row.answer_sdp ?? null;
 
       const nextFirestoreCallId =
         typeof firestoreCallId === 'string' && /^[a-zA-Z0-9_-]{8,128}$/.test(firestoreCallId.trim())
@@ -4444,12 +4480,37 @@ export function createApiRouter(): express.Router {
         signalingMode === 'websocket' || signalingMode === 'firestore'
           ? signalingMode
           : row.signaling_mode;
-      const nextAnswerSdp: string | null =
-        answerSdp && typeof answerSdp === 'object'
-          ? JSON.stringify(answerSdp)
-          : typeof answerSdp === 'string' && answerSdp.trim()
-            ? JSON.stringify({ type: 'answer', sdp: answerSdp })
-            : row.answer_sdp ?? null;
+
+      if (
+        row.status === targetStatus &&
+        !calleeIceChanged &&
+        nextAnswerSdp === (row.answer_sdp ?? null) &&
+        nextFirestoreCallId === row.firestore_call_id &&
+        nextSignalingMode === row.signaling_mode
+      ) {
+        res.json({ call: serializeCallLog(row, req.userId!) });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      const answeredAt = targetStatus === 'accepted' ? (row.answered_at || now) : row.answered_at;
+      const endedAt = terminal.has(targetStatus) ? now : null;
+      let durationSeconds = Number(row.duration_seconds || 0);
+      if (terminal.has(targetStatus) && answeredAt) {
+        const startMs = Date.parse(answeredAt);
+        const endMs = Date.parse(now);
+        if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs) {
+          durationSeconds = Math.max(0, Math.round((endMs - startMs) / 1000));
+        }
+      }
+
+      const isTerminal = terminal.has(targetStatus) ? 1 : 0;
+      const finalCalleeIceJson =
+        isTerminal === 1
+          ? null
+          : nextCalleeIce.length > 0
+            ? JSON.stringify(nextCalleeIce)
+            : null;
 
       db.prepare(
         `UPDATE call_logs
@@ -4457,6 +4518,7 @@ export function createApiRouter(): express.Router {
              firestore_call_id = ?,
              signaling_mode = ?,
              answer_sdp = ?,
+             callee_ice_json = ?,
              answered_at = ?,
              ended_at = ?,
              duration_seconds = ?,
@@ -4465,15 +4527,16 @@ export function createApiRouter(): express.Router {
              updated_at = ?
          WHERE id = ?`
       ).run(
-        status,
+        targetStatus,
         nextFirestoreCallId,
         nextSignalingMode,
         nextAnswerSdp,
+        finalCalleeIceJson,
         answeredAt,
         endedAt,
         durationSeconds,
-        terminal.has(status) ? 1 : 0,
-        terminal.has(status) ? 1 : 0,
+        isTerminal,
+        isTerminal,
         now,
         row.id
       );
@@ -4481,14 +4544,16 @@ export function createApiRouter(): express.Router {
       await persistCallLogToCloud(row.id);
 
       const updatedRow = db.prepare('SELECT * FROM call_logs WHERE id = ?').get(row.id) as CallLogRow;
-      sendToUser(row.caller_id, 'call:status', {
-        call: serializeCallLog(updatedRow, row.caller_id),
-      });
-      sendToUser(row.callee_id, 'call:status', {
-        call: serializeCallLog(updatedRow, row.callee_id),
-      });
+      if (row.status !== targetStatus) {
+        sendToUser(row.caller_id, 'call:status', {
+          call: serializeCallLog(updatedRow, row.caller_id),
+        });
+        sendToUser(row.callee_id, 'call:status', {
+          call: serializeCallLog(updatedRow, row.callee_id),
+        });
+      }
 
-      if (terminal.has(status)) {
+      if (status && terminal.has(status) && row.status !== targetStatus) {
         void notifyUserCallStatusPush({
           calleeId: row.callee_id,
           callerId: row.caller_id,

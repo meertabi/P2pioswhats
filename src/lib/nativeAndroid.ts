@@ -7,6 +7,7 @@ export interface P2PNativeBridge {
   unregisterPush?: () => void;
   setCallAudioMode?: (active: boolean) => void;
   micCheck?: () => string;
+  requestPersistentStorage?: () => void;
 }
 
 export interface NativeAndroidEventDetail {

@@ -12,7 +12,9 @@ export function isCallDebugEnabled(): boolean {
   }
 }
 
-export function callLog(role: 'caller' | 'callee' | 'system', message: string, data?: unknown): void {
+export type CallDebugRole = 'caller' | 'callee' | 'system' | 'conn' | 'ice';
+
+export function callLog(role: CallDebugRole, message: string, data?: unknown): void {
   if (!isCallDebugEnabled()) return;
   const time = new Date().toISOString().split('T')[1].slice(0, 12);
   const prefix = `[P2P Call Debug][${time}][${role.toUpperCase()}]`;
@@ -23,7 +25,7 @@ export function callLog(role: 'caller' | 'callee' | 'system', message: string, d
   }
 }
 
-export function callError(role: 'caller' | 'callee' | 'system', message: string, err?: unknown): void {
+export function callError(role: CallDebugRole, message: string, err?: unknown): void {
   if (!isCallDebugEnabled()) return;
   const time = new Date().toISOString().split('T')[1].slice(0, 12);
   const prefix = `[P2P Call Debug][${time}][${role.toUpperCase()} ERROR]`;

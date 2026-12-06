@@ -74,6 +74,9 @@ async function ensureCloudSqlAdditiveSchema(): Promise<void> {
     if (!existingCols.has('call_logs.caller_ice_json')) {
       neededAlters.push('ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS caller_ice_json text;');
     }
+    if (!existingCols.has('call_logs.callee_ice_json')) {
+      neededAlters.push('ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS callee_ice_json text;');
+    }
     if (!existingCols.has('call_logs.caller_cleared')) {
       neededAlters.push('ALTER TABLE call_logs ADD COLUMN IF NOT EXISTS caller_cleared integer NOT NULL DEFAULT 0;');
     }

@@ -25,6 +25,22 @@ if (typeof window !== 'undefined') {
     },
     { passive: false }
   );
+
+  // Request browser persistent storage (prevents eviction on low disk)
+  if (typeof navigator !== 'undefined' && navigator.storage && typeof navigator.storage.persisted === 'function') {
+    navigator.storage.persisted().then((persisted) => {
+      if (!persisted && typeof navigator.storage.persist === 'function') {
+        void navigator.storage.persist().catch(() => {});
+      }
+    }).catch(() => {});
+  }
+
+  // Request native Android bridge persistent storage
+  try {
+    window.P2PNative?.requestPersistentStorage?.();
+  } catch {
+    // Non-native environment
+  }
 }
 
 createRoot(document.getElementById('root')!).render(<App />);

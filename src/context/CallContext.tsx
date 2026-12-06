@@ -117,14 +117,44 @@ function readSeenAt(userId?: string): string | null {
   }
 }
 
+function readCachedCalls(userId?: string | null): { calls: CallLogItem[]; missedCount: number } {
+  if (!userId || typeof window === 'undefined') return { calls: [], missedCount: 0 };
+  try {
+    const raw = localStorage.getItem(`p2p_calls_cache_v1:${userId}`);
+    if (!raw) return { calls: [], missedCount: 0 };
+    const parsed = JSON.parse(raw) as { calls?: CallLogItem[]; missedCount?: number };
+    if (parsed && Array.isArray(parsed.calls)) {
+      return {
+        calls: parsed.calls,
+        missedCount: typeof parsed.missedCount === 'number' ? parsed.missedCount : 0,
+      };
+    }
+  } catch {
+    // Ignore storage parse errors
+  }
+  return { calls: [], missedCount: 0 };
+}
+
+function writeCachedCalls(userId: string, calls: CallLogItem[], missedCount: number): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(
+      `p2p_calls_cache_v1:${userId}`,
+      JSON.stringify({ calls: calls.slice(0, 100), missedCount, updatedAt: Date.now() })
+    );
+  } catch {
+    // Ignore storage quota
+  }
+}
+
 export function CallProvider({ children }: { children: React.ReactNode }) {
   const { user, initializing, platformStatus, refreshSession, sendWsEvent, subscribeWs, wsConnected } = useAuth();
   const { showToast } = useToast();
 
   const [activeCall, setActiveCall] = useState<ActiveCallSession | null>(null);
-  const [callHistory, setCallHistory] = useState<CallLogItem[]>([]);
+  const [callHistory, setCallHistory] = useState<CallLogItem[]>(() => readCachedCalls(user?.id).calls);
   const [loadingHistory, setLoadingHistory] = useState(false);
-  const [missedCount, setMissedCount] = useState(0);
+  const [missedCount, setMissedCount] = useState<number>(() => readCachedCalls(user?.id).missedCount);
   const [callsSeenAt, setCallsSeenAt] = useState<string | null>(() => readSeenAt(user?.id));
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [linkingGoogle, setLinkingGoogle] = useState(false);
@@ -141,6 +171,8 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
   const answerPollTimerRef = useRef<number | null>(null);
   const durationTimerRef = useRef<number | null>(null);
   const disconnectGraceTimerRef = useRef<number | null>(null);
+  const connectingTimeoutRef = useRef<number | null>(null);
+  const iceRestartAttemptedRef = useRef(false);
   const firestoreCallUnsubRef = useRef<Unsubscribe | null>(null);
   const firestoreCandUnsubRef = useRef<Unsubscribe | null>(null);
   const firestoreHandledOfferIdsRef = useRef<Set<string>>(new Set());
@@ -193,6 +225,11 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
     timer: number | null;
     candidates: RTCIceCandidateInit[];
   } | null>(null);
+  const calleeIceBufferRef = useRef<{
+    callId: string;
+    timer: number | null;
+    candidates: RTCIceCandidateInit[];
+  } | null>(null);
   const syncingActiveCallRef = useRef(false);
 
   const activeCallRef = useRef<ActiveCallSession | null>(null);
@@ -213,10 +250,15 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
     setLoadingHistory(true);
     try {
       const res = await apiRequest<{ calls: CallLogItem[]; missedCount: number }>('/calls/history');
-      setCallHistory(res.calls || []);
-      setMissedCount(res.missedCount || 0);
+      const freshCalls = res.calls || [];
+      const freshMissed = res.missedCount || 0;
+      setCallHistory(freshCalls);
+      setMissedCount(freshMissed);
+      if (userRef.current?.id) {
+        writeCachedCalls(userRef.current.id, freshCalls, freshMissed);
+      }
     } catch {
-      // Non-fatal
+      // Non-fatal: keep existing cached call history
     } finally {
       setLoadingHistory(false);
     }
@@ -229,11 +271,25 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
       setMissedCount(0);
       return;
     }
+    const cached = readCachedCalls(user.id);
+    if (cached.calls.length > 0) {
+      setCallHistory(cached.calls);
+      setMissedCount(cached.missedCount);
+    }
     const timer = window.setTimeout(() => {
       void refreshCallHistory();
     }, 450);
     return () => window.clearTimeout(timer);
   }, [refreshCallHistory, user?.id]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleOnline = () => {
+      void refreshCallHistory();
+    };
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, [refreshCallHistory]);
 
   const clearAllCallHistory = useCallback(async () => {
     if (!userRef.current) return;
@@ -404,11 +460,21 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
       firestoreCandUnsubRef.current();
       firestoreCandUnsubRef.current = null;
     }
+    if (connectingTimeoutRef.current !== null) {
+      window.clearTimeout(connectingTimeoutRef.current);
+      connectingTimeoutRef.current = null;
+    }
     if (outgoingIceBufferRef.current) {
       if (outgoingIceBufferRef.current.timer !== null) {
         window.clearTimeout(outgoingIceBufferRef.current.timer);
       }
       outgoingIceBufferRef.current = null;
+    }
+    if (calleeIceBufferRef.current) {
+      if (calleeIceBufferRef.current.timer !== null) {
+        window.clearTimeout(calleeIceBufferRef.current.timer);
+      }
+      calleeIceBufferRef.current = null;
     }
   }, []);
 
@@ -421,6 +487,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
   const cleanupCallResources = useCallback(() => {
     clearTimersAndSignaling();
     setCallAudioMode(false);
+    iceRestartAttemptedRef.current = false;
     pendingIceCandidatesRef.current = [];
     syncedCandidatesRef.current.clear();
     pendingIncomingOfferRef.current = null;
@@ -731,6 +798,41 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
           } else if (buf.timer === null) {
             buf.timer = window.setTimeout(flushCallerIce, 350);
           }
+        } else if (params.role === 'callee' && activeCallRef.current?.callId === params.callId) {
+          let buf = calleeIceBufferRef.current;
+          if (!buf || buf.callId !== params.callId) {
+            buf = { callId: params.callId, timer: null, candidates: [] };
+            calleeIceBufferRef.current = buf;
+          }
+          if (buf.candidates.length < 24) {
+            buf.candidates.push(candJson);
+          }
+          const flushCalleeIce = () => {
+            const currentBuf = calleeIceBufferRef.current;
+            if (!currentBuf || currentBuf.callId !== params.callId) return;
+            currentBuf.timer = null;
+            const batch = currentBuf.candidates.splice(0, 24);
+            if (batch.length === 0) return;
+            void fetch(`/api/calls/${encodeURIComponent(params.callId)}`, {
+              method: 'PATCH',
+              credentials: 'include',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Requested-With': 'XMLHttpRequest',
+                ...(getAuthToken() ? { Authorization: `Bearer ${getAuthToken()}` } : {}),
+              },
+              body: JSON.stringify({ calleeIceCandidates: batch }),
+            }).catch(() => {});
+          };
+          if (buf.candidates.length >= 6) {
+            if (buf.timer !== null) {
+              window.clearTimeout(buf.timer);
+              buf.timer = null;
+            }
+            flushCalleeIce();
+          } else if (buf.timer === null) {
+            buf.timer = window.setTimeout(flushCalleeIce, 350);
+          }
         }
       };
 
@@ -740,8 +842,32 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
         const state = pc.connectionState;
         const iceState = pc.iceConnectionState;
 
+        if (state === 'connecting' || iceState === 'checking') {
+          if (connectingTimeoutRef.current === null) {
+            connectingTimeoutRef.current = window.setTimeout(() => {
+              connectingTimeoutRef.current = null;
+              const live = activeCallRef.current;
+              if (
+                live &&
+                live.callId === params.callId &&
+                (live.state === 'connecting' || live.state === 'ringing')
+              ) {
+                callError('conn', 'Call connecting timed out after 12s');
+                const toastMsg = !live.hasTurnRelay
+                  ? 'Connection nahi ban saki. Mobile data par TURN relay zaroori hai.'
+                  : 'Network issue — dobara try karein';
+                void markCallEndedAndCleanup('failed', 'hangup', toastMsg);
+              }
+            }, 12000);
+          }
+        }
+
         if (state === 'connected' || iceState === 'connected' || iceState === 'completed') {
           callLog('caller', `Connection established (state=${state}, ice=${iceState})`);
+          if (connectingTimeoutRef.current !== null) {
+            window.clearTimeout(connectingTimeoutRef.current);
+            connectingTimeoutRef.current = null;
+          }
           setCallAudioMode(true);
           if (disconnectGraceTimerRef.current !== null) {
             window.clearTimeout(disconnectGraceTimerRef.current);
@@ -779,11 +905,62 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
             }, 8000);
           }
         } else if (state === 'failed' || iceState === 'failed') {
-          void markCallEndedAndCleanup(
-            'failed',
-            'hangup',
-            'Voice connection failed. Check microphone or network firewall/TURN settings.'
-          );
+          if (connectingTimeoutRef.current !== null) {
+            window.clearTimeout(connectingTimeoutRef.current);
+            connectingTimeoutRef.current = null;
+          }
+          if (!iceRestartAttemptedRef.current && typeof pc.restartIce === 'function') {
+            iceRestartAttemptedRef.current = true;
+            callLog('conn', 'ICE connection failed - attempting pc.restartIce() once...');
+            if (connectingTimeoutRef.current === null) {
+              connectingTimeoutRef.current = window.setTimeout(() => {
+                connectingTimeoutRef.current = null;
+                const live = activeCallRef.current;
+                if (live && live.callId === params.callId && live.state !== 'active') {
+                  const toastMsg = !live.hasTurnRelay
+                    ? 'Connection nahi ban saki. Mobile data par TURN relay zaroori hai.'
+                    : 'Network issue — dobara try karein';
+                  void markCallEndedAndCleanup('failed', 'hangup', toastMsg);
+                }
+              }, 8000);
+            }
+            try {
+              pc.restartIce();
+              if (params.role === 'caller') {
+                void pc
+                  .createOffer({ iceRestart: true })
+                  .then(async (restartOffer) => {
+                    if (pcRef.current !== pc || !activeCallRef.current || activeCallRef.current.callId !== params.callId) return;
+                    await pc.setLocalDescription(restartOffer);
+                    void apiRequest(`/calls/${params.callId}/offer`, {
+                      method: 'POST',
+                      body: JSON.stringify({
+                        offerSdp: { type: restartOffer.type, sdp: restartOffer.sdp },
+                      }),
+                    }).catch(() => {});
+                    sendWsEvent('call:signal', {
+                      callId: params.callId,
+                      conversationId: params.conversationId,
+                      targetUserId: params.peerId,
+                      signalType: 'offer',
+                      payload: {
+                        sdp: restartOffer.sdp,
+                        type: restartOffer.type,
+                        iceRestart: true,
+                      },
+                    });
+                  })
+                  .catch((e) => callError('conn', 'ICE restart offer failed', e));
+              }
+              return;
+            } catch (e) {
+              callError('conn', 'restartIce failed', e);
+            }
+          }
+          const toastMsg = !current.hasTurnRelay
+            ? 'Connection nahi ban saki. Mobile data par TURN relay zaroori hai.'
+            : 'Voice connection failed. Check microphone or network firewall/TURN settings.';
+          void markCallEndedAndCleanup('failed', 'hangup', toastMsg);
         }
       };
 
@@ -1023,14 +1200,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
         }
         answerPollTimerRef.current = window.setInterval(async () => {
           const curr = activeCallRef.current;
-          if (!curr || curr.callId !== callRecord.id || curr.state === 'active' || curr.state === 'connecting') {
-            if (answerPollTimerRef.current !== null) {
-              window.clearInterval(answerPollTimerRef.current);
-              answerPollTimerRef.current = null;
-            }
-            return;
-          }
-          if (remoteDescSetRef.current) {
+          if (!curr || curr.callId !== callRecord.id || curr.state === 'active') {
             if (answerPollTimerRef.current !== null) {
               window.clearInterval(answerPollTimerRef.current);
               answerPollTimerRef.current = null;
@@ -1041,9 +1211,10 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
             const activeRes = await apiRequest<{
               call: CallLogItem | null;
               answerSdp?: RTCSessionDescriptionInit | { sdp?: string } | null;
+              calleeIceCandidates?: RTCIceCandidateInit[];
             }>('/calls/active');
             if (activeRes.call && activeRes.call.id === callRecord.id) {
-              if (activeRes.call.status === 'accepted' && activeRes.answerSdp) {
+              if (activeRes.call.status === 'accepted' && activeRes.answerSdp && !remoteDescSetRef.current) {
                 const sdp =
                   typeof activeRes.answerSdp === 'string'
                     ? activeRes.answerSdp
@@ -1056,10 +1227,6 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
                     window.clearTimeout(ringTimeoutRef.current);
                     ringTimeoutRef.current = null;
                   }
-                  if (answerPollTimerRef.current !== null) {
-                    window.clearInterval(answerPollTimerRef.current);
-                    answerPollTimerRef.current = null;
-                  }
                   const activePc = pcRef.current;
                   if (activePc) {
                     await activePc.setRemoteDescription(new RTCSessionDescription({ type: 'answer', sdp }));
@@ -1068,16 +1235,51 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
                     setActiveCall((prev) =>
                       prev && prev.callId === callRecord.id ? { ...prev, state: 'connecting' } : prev
                     );
+                    if (connectingTimeoutRef.current === null) {
+                      connectingTimeoutRef.current = window.setTimeout(() => {
+                        connectingTimeoutRef.current = null;
+                        const live = activeCallRef.current;
+                        if (
+                          live &&
+                          live.callId === callRecord.id &&
+                          (live.state === 'connecting' || live.state === 'ringing')
+                        ) {
+                          callError('conn', 'Call connecting timed out after 12s');
+                          const toastMsg = !live.hasTurnRelay
+                            ? 'Connection nahi ban saki. Mobile data par TURN relay zaroori hai.'
+                            : 'Network issue — dobara try karein';
+                          void markCallEndedAndCleanup('failed', 'hangup', toastMsg);
+                        }
+                      }, 12000);
+                    }
                   }
                 }
-              } else if (['rejected', 'busy', 'ended', 'missed'].includes(activeRes.call.status)) {
+              }
+
+              // Poll and apply callee ICE candidates delivered by server
+              if (Array.isArray(activeRes.calleeIceCandidates)) {
+                let seenSet = syncedCandidatesRef.current.get(callRecord.id);
+                if (!seenSet) {
+                  seenSet = new Set();
+                  syncedCandidatesRef.current.set(callRecord.id, seenSet);
+                }
+                for (const cand of activeRes.calleeIceCandidates) {
+                  const key = `${cand.candidate || ''}|${cand.sdpMid || ''}|${cand.sdpMLineIndex ?? ''}`;
+                  if (!seenSet.has(key)) {
+                    seenSet.add(key);
+                    void handleRemoteIceCandidate(cand);
+                  }
+                }
+              }
+
+              if (['rejected', 'busy', 'ended', 'missed'].includes(activeRes.call.status)) {
                 cleanupCallResources();
                 notifyConvCallChanged(conversationId);
                 void refreshCallHistory();
               }
             }
           } catch {}
-        }, 2000);
+        }, 1500);
 
         ringTimeoutRef.current = window.setTimeout(() => {
           ringTimeoutRef.current = null;
@@ -1341,6 +1543,11 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
       const effectiveSignalingMode =
         current.signalingMode === 'firestore' && !myFbUid ? 'websocket' : current.signalingMode;
 
+      const initialCalleeIce =
+        calleeIceBufferRef.current?.callId === current.callId
+          ? calleeIceBufferRef.current.candidates.splice(0, 24)
+          : [];
+
       const patchRes = await fetch(`/api/calls/${encodeURIComponent(current.callId)}`, {
         method: 'PATCH',
         credentials: 'include',
@@ -1353,6 +1560,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
           status: 'accepted',
           signalingMode: effectiveSignalingMode,
           answerSdp: answer.sdp,
+          ...(initialCalleeIce.length > 0 ? { calleeIceCandidates: initialCalleeIce } : {}),
         }),
       });
 
@@ -1372,6 +1580,24 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
         }
         const errJson = await patchRes.json().catch(() => ({}));
         throw new Error((errJson as { error?: string }).error || 'Failed to accept call.');
+      }
+
+      if (connectingTimeoutRef.current === null && activeCallRef.current?.state !== 'active') {
+        connectingTimeoutRef.current = window.setTimeout(() => {
+          connectingTimeoutRef.current = null;
+          const live = activeCallRef.current;
+          if (
+            live &&
+            live.callId === current.callId &&
+            (live.state === 'connecting' || live.state === 'ringing')
+          ) {
+            callError('conn', 'Call connecting timed out after 12s');
+            const toastMsg = !live.hasTurnRelay
+              ? 'Connection nahi ban saki. Mobile data par TURN relay zaroori hai.'
+              : 'Network issue — dobara try karein';
+            void markCallEndedAndCleanup('failed', 'hangup', toastMsg);
+          }
+        }, 12000);
       }
 
       const answeredNow = Date.now();
@@ -1604,6 +1830,33 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
 
         if (signalType === 'offer') {
           if (typeof payload.sdp === 'string') {
+            if (
+              payload.iceRestart &&
+              curr &&
+              curr.callId === callId &&
+              curr.direction === 'incoming' &&
+              pcRef.current
+            ) {
+              const activePc = pcRef.current;
+              try {
+                await activePc.setRemoteDescription(
+                  new RTCSessionDescription({ type: 'offer', sdp: payload.sdp })
+                );
+                await flushPendingIce(activePc);
+                const restartAnswer = await activePc.createAnswer();
+                await activePc.setLocalDescription(restartAnswer);
+                sendWsEvent('call:signal', {
+                  callId,
+                  conversationId: curr.conversationId,
+                  targetUserId: curr.peer.id,
+                  signalType: 'answer',
+                  payload: { sdp: restartAnswer.sdp, type: restartAnswer.type, iceRestart: true },
+                });
+              } catch (e) {
+                callError('callee', 'ICE restart answer failed', e);
+              }
+              return;
+            }
             pendingIncomingOfferRef.current = {
               type: 'offer',
               sdp: payload.sdp,
@@ -1629,7 +1882,8 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
 
         if (signalType === 'answer') {
           const pc = pcRef.current;
-          if (pc && typeof payload.sdp === 'string' && !remoteDescSetRef.current) {
+          const isIceRestart = Boolean(payload.iceRestart);
+          if (pc && typeof payload.sdp === 'string' && (!remoteDescSetRef.current || isIceRestart)) {
             stopOutgoingRingback();
             if (ringTimeoutRef.current !== null) {
               window.clearTimeout(ringTimeoutRef.current);
@@ -1641,9 +1895,28 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
               );
               remoteDescSetRef.current = true;
               await flushPendingIce(pc);
-              setActiveCall((prev) =>
-                prev && prev.callId === callId ? { ...prev, state: 'connecting' } : prev
-              );
+              if (!isIceRestart) {
+                setActiveCall((prev) =>
+                  prev && prev.callId === callId ? { ...prev, state: 'connecting' } : prev
+                );
+              }
+              if (connectingTimeoutRef.current === null && activeCallRef.current?.state !== 'active') {
+                connectingTimeoutRef.current = window.setTimeout(() => {
+                  connectingTimeoutRef.current = null;
+                  const live = activeCallRef.current;
+                  if (
+                    live &&
+                    live.callId === callId &&
+                    (live.state === 'connecting' || live.state === 'ringing')
+                  ) {
+                    callError('conn', 'Call connecting timed out after 12s');
+                    const toastMsg = !live.hasTurnRelay
+                      ? 'Connection nahi ban saki. Mobile data par TURN relay zaroori hai.'
+                      : 'Network issue — dobara try karein';
+                    void markCallEndedAndCleanup('failed', 'hangup', toastMsg);
+                  }
+                }, 12000);
+              }
             } catch {
               // Ignore duplicate answer
             }
