@@ -64,7 +64,19 @@ function broadcastPresence(userId: string, isOnline: boolean): void {
 }
 
 export function attachWebSocketServer(server: HttpServer): void {
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  const wss = new WebSocketServer({ noServer: true });
+
+  server.on('upgrade', (req, socket, head) => {
+    try {
+      const pathname = new URL(req.url || '/', 'http://localhost').pathname;
+      if (pathname !== '/ws') return;
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        wss.emit('connection', ws, req);
+      });
+    } catch {
+      socket.destroy();
+    }
+  });
 
   const heartbeat = setInterval(() => {
     for (const client of wss.clients) {

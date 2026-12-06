@@ -104,8 +104,8 @@ async function ensureCloudSqlAdditiveSchema(): Promise<void> {
     if (!existingCols.has('attachments.storage_provider')) {
       neededAlters.push("ALTER TABLE attachments ADD COLUMN IF NOT EXISTS storage_provider text NOT NULL DEFAULT 'local';");
     }
-    if (neededAlters.length > 0) {
-      await pgDb.execute(sql.raw(neededAlters.join('\n')));
+    for (const alterSql of neededAlters) {
+      await pgDb.execute(sql.raw(alterSql));
     }
   } catch (err) {
     console.warn('[cloudsql-sync] additive schema check warning:', err instanceof Error ? err.message : err);
@@ -537,9 +537,9 @@ export async function ensureCloudSqlHydrated(forceMerge = false): Promise<void> 
         const stmtCalls = db.prepare(
           `INSERT OR IGNORE INTO call_logs (
             id, conversation_id, caller_id, callee_id, call_type, status,
-            signaling_mode, firestore_call_id, offer_sdp, caller_ice_json, caller_cleared, callee_cleared,
-            started_at, answered_at, ended_at, duration_seconds, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            signaling_mode, firestore_call_id, offer_sdp, answer_sdp, caller_ice_json, callee_ice_json,
+            caller_cleared, callee_cleared, started_at, answered_at, ended_at, duration_seconds, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         );
         for (const r of pgCallLogs) {
           stmtCalls.run(
@@ -552,7 +552,9 @@ export async function ensureCloudSqlHydrated(forceMerge = false): Promise<void> 
             r.signalingMode,
             r.firestoreCallId ?? null,
             r.offerSdp ?? null,
+            r.answerSdp ?? null,
             r.callerIceJson ?? null,
+            r.calleeIceJson ?? null,
             Number(r.callerCleared || 0),
             Number(r.calleeCleared || 0),
             r.startedAt,
@@ -1668,7 +1670,9 @@ export async function persistCallLogToCloud(callId: string): Promise<void> {
       signalingMode: String(r.signaling_mode || 'firestore'),
       firestoreCallId: r.firestore_call_id ? String(r.firestore_call_id) : null,
       offerSdp: r.offer_sdp ? String(r.offer_sdp) : null,
+      answerSdp: r.answer_sdp ? String(r.answer_sdp) : null,
       callerIceJson: r.caller_ice_json ? String(r.caller_ice_json) : null,
+      calleeIceJson: r.callee_ice_json ? String(r.callee_ice_json) : null,
       callerCleared: Number(r.caller_cleared || 0),
       calleeCleared: Number(r.callee_cleared || 0),
       startedAt: String(r.started_at),
@@ -1684,7 +1688,9 @@ export async function persistCallLogToCloud(callId: string): Promise<void> {
         signalingMode: String(r.signaling_mode || 'firestore'),
         firestoreCallId: r.firestore_call_id ? String(r.firestore_call_id) : null,
         offerSdp: r.offer_sdp ? String(r.offer_sdp) : null,
+        answerSdp: r.answer_sdp ? String(r.answer_sdp) : null,
         callerIceJson: r.caller_ice_json ? String(r.caller_ice_json) : null,
+        calleeIceJson: r.callee_ice_json ? String(r.callee_ice_json) : null,
         callerCleared: Number(r.caller_cleared || 0),
         calleeCleared: Number(r.callee_cleared || 0),
         answeredAt: r.answered_at ? String(r.answered_at) : null,
@@ -2084,9 +2090,9 @@ async function hydrateSingleUserBundleFromPgRow(
     const stmtCalls = db.prepare(
       `INSERT OR IGNORE INTO call_logs (
         id, conversation_id, caller_id, callee_id, call_type, status,
-        signaling_mode, firestore_call_id, offer_sdp, caller_ice_json, caller_cleared, callee_cleared,
-        started_at, answered_at, ended_at, duration_seconds, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        signaling_mode, firestore_call_id, offer_sdp, answer_sdp, caller_ice_json, callee_ice_json,
+        caller_cleared, callee_cleared, started_at, answered_at, ended_at, duration_seconds, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
     for (const r of pgCallLogs) {
       stmtCalls.run(
@@ -2099,7 +2105,9 @@ async function hydrateSingleUserBundleFromPgRow(
         r.signalingMode,
         r.firestoreCallId ?? null,
         r.offerSdp ?? null,
+        r.answerSdp ?? null,
         r.callerIceJson ?? null,
+        r.calleeIceJson ?? null,
         Number(r.callerCleared || 0),
         Number(r.calleeCleared || 0),
         r.startedAt,
