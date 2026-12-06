@@ -15,6 +15,7 @@ import {
   verifyPersistentDeviceCookieAsync,
   verifySessionToken,
 } from './auth.ts';
+import { getPlatformConfig } from './config.ts';
 import {
   deleteFileVersionFromB2,
   downloadFileFromB2ById,
@@ -32,10 +33,11 @@ import {
   SUPPORTED_LANGUAGES,
   type EpubAssetCounts,
   type EpubChapter,
+  type EpubSegment,
   type SupportedLanguage,
 } from './epub.ts';
 
-export type EngineTier = 'pro' | 'lite_pro' | 'lite_max' | 'spitze' | 'bunny';
+export type EngineTier = 'pro' | 'lite_pro' | 'lite_max' | 'spitze' | 'bunny' | 'poop';
 export type TranslationMode = 'bilingual' | 'only';
 
 export interface BookCharacter {
@@ -85,6 +87,7 @@ const TIER_PUBLIC_LABELS: Record<EngineTier, string> = {
   lite_max: 'Lite Max',
   spitze: 'Spitze',
   bunny: 'Bunny',
+  poop: 'Poop💩 (beta)',
 };
 
 // Admin-only labels shown inside /khuljasimsim so admin always knows which AI powers each tier
@@ -94,6 +97,7 @@ const ADMIN_TIER_LABELS: Record<EngineTier, string> = {
   lite_max: 'Lite Max (DeepL API)',
   spitze: 'Spitze (Groq 2nd Key)',
   bunny: 'Bunny (A2Agent DeepSeek)',
+  poop: 'Poop💩 (beta) (Kira stealth-tinsel-alpha)',
 };
 
 function isHttpsReq(req: Request): boolean {
@@ -228,17 +232,20 @@ async function getAuthenticatedUserId(req: Request): Promise<string | null> {
   return user.id;
 }
 
+export function isUserEffectivePremium(userId: string | null | undefined): boolean {
+  if (!userId) return false;
+  const row = db
+    .prepare('SELECT is_premium FROM profiles WHERE id = ?')
+    .get(userId) as { is_premium?: number } | undefined;
+  const cfg = getPlatformConfig();
+  return Boolean(row?.is_premium) && cfg.premiumStorageEnabled && cfg.premiumPrivilegesEnabled;
+}
+
 function resolveUserRetentionPolicy(userId: string | null | undefined): {
   accountTier: 'basic' | 'premium';
   retentionDays: number;
 } {
-  if (!userId) {
-    return { accountTier: 'basic', retentionDays: 7 };
-  }
-  const row = db
-    .prepare('SELECT is_premium FROM profiles WHERE id = ?')
-    .get(userId) as { is_premium?: number } | undefined;
-  const isPremium = Boolean(row?.is_premium);
+  const isPremium = isUserEffectivePremium(userId);
   return {
     accountTier: isPremium ? 'premium' : 'basic',
     retentionDays: isPremium ? 30 : 7,
@@ -286,6 +293,7 @@ interface TranslateCodeRow {
   redeemed_by_device_hash: string | null;
   redeemed_at: string | null;
   expires_at: string | null;
+  assigned_user_id?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -1034,6 +1042,501 @@ async function callA2AgentDeepSeek(params: {
   throw lastErr instanceof Error ? lastErr : new Error('Bunny translation engine request failed.');
 }
 
+// ============================================================================
+// "Poop💩 (beta)" TRANSLATION ENGINE (Strictly isolated to tier === 'poop')
+// ============================================================================
+
+const KIRA_MODEL_ID = 'stealth-tinsel-alpha';
+const KIRA_CONNECT_TIMEOUT_MS = 30_000;
+const KIRA_TOTAL_TIMEOUT_MS = 300_000;
+
+type KiraReasoningEffort = 'low' | 'medium' | 'high';
+
+function getKiraReasoningEffort(): KiraReasoningEffort {
+  const raw = process.env.KIRA_REASONING_EFFORT?.trim().toLowerCase();
+  if (raw === 'low' || raw === 'medium' || raw === 'high') {
+    return raw;
+  }
+  return 'medium'; // NEVER "minimal"
+}
+
+function getKiraConcurrency(): number {
+  const raw = Number.parseInt(process.env.KIRA_CONCURRENCY || '8', 10);
+  if (!Number.isFinite(raw)) return 8;
+  return Math.min(8, Math.max(1, raw));
+}
+
+function resolveKiraEndpointUrl(): string {
+  const raw = (process.env.KIRA_API_URL || process.env.KIRA_BASE_URL || '').trim();
+  if (!raw) {
+    throw new Error('Poop💩 (beta) translation engine endpoint is not configured on the server.');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error('Poop💩 (beta) translation engine URL is invalid.');
+  }
+  if (parsed.protocol !== 'https:' && parsed.hostname !== 'localhost' && parsed.hostname !== '127.0.0.1') {
+    throw new Error('Poop💩 (beta) translation engine URL must use HTTPS.');
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/, '');
+  if (cleanPath.endsWith('/chat/completions') || cleanPath.endsWith('/completions')) {
+    return parsed.toString();
+  }
+  if (cleanPath.endsWith('/v1')) {
+    parsed.pathname = `${cleanPath}/chat/completions`;
+    return parsed.toString();
+  }
+  parsed.pathname = `${cleanPath}/v1/chat/completions`;
+  return parsed.toString();
+}
+
+function getKiraCredentials(): { apiKey: string; endpointUrl: string } {
+  const apiKey = process.env.KIRA_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error('Poop💩 (beta) translation engine API credentials are not configured on the server.');
+  }
+  const endpointUrl = resolveKiraEndpointUrl();
+  return { apiKey, endpointUrl };
+}
+
+class KiraFatalConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'KiraFatalConfigError';
+  }
+}
+
+function stripMarkdownJsonFences(raw: string): string {
+  return raw
+    .replace(/^\s*```(?:json)?\s*/i, '')
+    .replace(/\s*```\s*$/i, '')
+    .trim();
+}
+
+function extractFirstJsonObject(raw: string): string | null {
+  const cleaned = stripMarkdownJsonFences(raw);
+  const start = cleaned.indexOf('{');
+  if (start === -1) return null;
+
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < cleaned.length; i += 1) {
+    const ch = cleaned[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '{') {
+      depth += 1;
+    } else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        return cleaned.slice(start, i + 1);
+      }
+    }
+  }
+
+  const lastBrace = cleaned.lastIndexOf('}');
+  if (lastBrace > start) {
+    return cleaned.slice(start, lastBrace + 1);
+  }
+  return null;
+}
+
+function buildKiraGlossaryBlock(bookContext: BookContext): string {
+  const lines: string[] = [];
+  for (const ch of bookContext.characters.slice(0, 35)) {
+    const src = (ch.name || '').trim();
+    const tgt = (ch.translatedName || '').trim();
+    if (!src || !tgt) continue;
+    const roleLower = `${ch.role || ''} ${ch.speechStyle || ''}`.toLowerCase();
+    const genderTag = /\b(?:female|girl|woman|mother|sister|she|her)\b/.test(roleLower)
+      ? ' (f)'
+      : /\b(?:male|boy|man|father|brother|he|him)\b/.test(roleLower)
+        ? ' (m)'
+        : '';
+    const extra = [ch.role, ch.speechStyle].filter(Boolean).join(', ');
+    lines.push(`${src}${genderTag} → ${tgt}${extra ? ` [${extra}]` : ''}`);
+  }
+  for (const g of bookContext.glossary.slice(0, 45)) {
+    const src = (g.source || '').trim();
+    const tgt = (g.target || '').trim();
+    if (!src || !tgt) continue;
+    lines.push(`${src} → ${tgt}${g.note ? ` [${g.note}]` : ''}`);
+  }
+  return lines.length > 0 ? lines.join('\n') : 'none';
+}
+
+function buildKiraSystemPrompt(targetLanguage: SupportedLanguage, glossaryText: string): string {
+  return [
+    `You are an expert literary translator of Japanese light novels and fiction into ${targetLanguage}.`,
+    `Write like a professional published translation: natural, fluent, emotionally faithful, as if the`,
+    `book had been written in ${targetLanguage}. Never translate word for word.`,
+    '',
+    'RULES',
+    '1. Translate meaning, not words. Idioms and phrasal verbs by meaning:',
+    '   "I could tell" = I noticed/sensed (not "I was able to tell");',
+    '   "change one\'s mind" = change one\'s decision; "after all" = anyway / as expected (not "at the end");',
+    '   "the other day" = a few days ago (not "the second day"); "by any chance" = perhaps / is it that;',
+    '   "call out / call someone over" = shout to / summon (a phone call only if a phone is involved);',
+    '   "Hey!" is an interjection, never transliterate it. Watch homographs (maze/desk, tear/tear).',
+    '2. Names and honorifics stay exactly as they are: -san, -kun, -chan, -senpai, -sensei, -sama are kept',
+    `   and written in the ${targetLanguage} script. Never translate or alter character names; follow the`,
+    '   glossary spelling exactly.',
+    '3. Grammatical gender: for languages with gendered verbs or adjectives (Urdu, Hindi, French, German,',
+    '   Spanish, Arabic, etc.), work out from the context who is speaking and who is addressed, and make',
+    '   the grammar agree. Female characters must never get masculine forms, and vice versa.',
+    '4. Register: teenage dialogue is casual and spoken, not formal or literary. Polite forms only where',
+    '   the original is polite (teachers, seniors, strangers). Keep each character\'s speech style',
+    '   consistent: German du/Sie, French tu/vous, Urdu/Hindi tum/aap.',
+    '5. Generic "you" in narration ("you can\'t trust anyone") must be impersonal, not addressed to the reader.',
+    '6. Keep every number, name, quote and nuance. Do not add, skip, summarize, censor or explain.',
+    '   No translator notes.',
+    '7. Prefer native words over English loanwords unless people naturally say the loanword.',
+    '8. Language-specific style:',
+    '   Urdu: natural spoken Urdu (not bookish/Persianised), Urdu full stop "۔".',
+    '   Hindi: everyday Devanagari Hindi, not Sanskritised.',
+    '   German: „…" quotation marks. French: « … » with correct spacing before ! ? : ;',
+    '   English: natural fan-translation style, keep honorifics.',
+    '9. Output ONLY the requested JSON.',
+    '',
+    `GLOSSARY (source → ${targetLanguage}; (f)=female, (m)=male):`,
+    glossaryText || 'none',
+  ].join('\n');
+}
+
+function getNonLatinScriptRegex(targetLanguage: SupportedLanguage): RegExp | null {
+  switch (targetLanguage) {
+    case 'Urdu':
+      return /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/g;
+    case 'Hindi':
+      return /[\u0900-\u097F]/g;
+    case 'Chinese':
+      return /[\u4E00-\u9FFF\u3400-\u4DBF]/g;
+    case 'Japanese':
+      return /[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF\u3400-\u4DBF]/g;
+    default:
+      return null;
+  }
+}
+
+const KIRA_PREAMBLE_RE =
+  /^(?:here(?:'s| is)\s+(?:the\s+)?(?:translated\s+)?(?:text|translation|paragraphs?|json)|below\s+is\s+(?:the\s+)?translation|sure[,!:]\s*(?:here)?|certainly[,!:]\s*(?:here)?|translation\s*:|translated\s+text\s*:)/i;
+
+function validateAndParseKiraBatch(
+  raw: string,
+  items: { id: string; sourceText: string }[],
+  targetLanguage: SupportedLanguage
+): { ok: true; translations: Map<string, string> } | { ok: false; reason: string } {
+  const jsonText = extractFirstJsonObject(raw);
+  if (!jsonText) {
+    return { ok: false, reason: 'Response did not contain a JSON object' };
+  }
+
+  let parsed: { t?: Array<{ id?: unknown; text?: unknown }> };
+  try {
+    parsed = JSON.parse(jsonText) as { t?: Array<{ id?: unknown; text?: unknown }> };
+  } catch {
+    return { ok: false, reason: 'Malformed JSON in translation response' };
+  }
+
+  if (!parsed || !Array.isArray(parsed.t)) {
+    return { ok: false, reason: 'Missing "t" array in translation JSON' };
+  }
+
+  const byId = new Map<string, string>();
+  const returnedOrder: string[] = [];
+  for (const entry of parsed.t) {
+    if (!entry || typeof entry.text !== 'string' || (typeof entry.id !== 'string' && typeof entry.id !== 'number')) {
+      return { ok: false, reason: 'Invalid entry shape inside "t" array' };
+    }
+    const idStr = String(entry.id).trim();
+    const trText = entry.text.trim();
+    if (!idStr || !trText) {
+      return { ok: false, reason: `Empty id or translation for id "${idStr}"` };
+    }
+    if (!byId.has(idStr)) {
+      byId.set(idStr, trText);
+      returnedOrder.push(idStr);
+    }
+  }
+
+  if (returnedOrder.length !== items.length) {
+    return { ok: false, reason: `Expected ${items.length} translations, got ${returnedOrder.length}` };
+  }
+
+  const scriptRe = getNonLatinScriptRegex(targetLanguage);
+  const resultMap = new Map<string, string>();
+
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    if (returnedOrder[i] !== item.id) {
+      return { ok: false, reason: `Mismatched id order at position ${i}: expected ${item.id}, got ${returnedOrder[i]}` };
+    }
+    const tr = byId.get(item.id) || '';
+    if (!tr) {
+      return { ok: false, reason: `Missing translation for id ${item.id}` };
+    }
+    if (KIRA_PREAMBLE_RE.test(tr) && !KIRA_PREAMBLE_RE.test(item.sourceText.trim())) {
+      return { ok: false, reason: `Preamble text detected in id ${item.id}` };
+    }
+
+    const srcTrim = item.sourceText.trim();
+    const letterMatches = srcTrim.match(/\p{L}/gu);
+    if (letterMatches && letterMatches.length >= 3 && tr.toLowerCase() === srcTrim.toLowerCase()) {
+      return { ok: false, reason: `Translation identical to source for id ${item.id}` };
+    }
+
+    const srcLen = srcTrim.length;
+    const trLen = tr.length;
+    if (srcLen >= 6) {
+      if (trLen < srcLen * 0.4 || trLen > srcLen * 3.0) {
+        return {
+          ok: false,
+          reason: `Length ratio out of range (${trLen}/${srcLen}) for id ${item.id}`,
+        };
+      }
+    } else if (trLen < 1 || trLen > 24) {
+      return { ok: false, reason: `Short paragraph length out of range for id ${item.id}` };
+    }
+
+    if (scriptRe) {
+      const trLetters = tr.match(/\p{L}/gu);
+      if (trLetters && trLetters.length >= 4) {
+        const targetScriptLetters = tr.match(scriptRe);
+        const ratio = (targetScriptLetters?.length || 0) / trLetters.length;
+        if (ratio < 0.5) {
+          return {
+            ok: false,
+            reason: `Target script ratio too low (${ratio.toFixed(2)}) for id ${item.id}`,
+          };
+        }
+      }
+    }
+
+    resultMap.set(item.id, tr);
+  }
+
+  return { ok: true, translations: resultMap };
+}
+
+async function callKiraStreamingOnce(params: {
+  systemPrompt: string;
+  userPrompt: string;
+  controller: { paused: boolean; cancelled: boolean };
+}): Promise<string> {
+  const { apiKey, endpointUrl } = getKiraCredentials();
+
+  const totalAbort = new AbortController();
+  let connectTimedOut = false;
+  let totalTimedOut = false;
+  let connected = false;
+
+  const totalTimer = setTimeout(() => {
+    totalTimedOut = true;
+    totalAbort.abort(new Error('KIRA_TOTAL_TIMEOUT'));
+  }, KIRA_TOTAL_TIMEOUT_MS);
+
+  const connectTimer = setTimeout(() => {
+    if (!connected) {
+      connectTimedOut = true;
+      totalAbort.abort(new Error('KIRA_CONNECT_TIMEOUT'));
+    }
+  }, KIRA_CONNECT_TIMEOUT_MS);
+
+  const pauseWatch = setInterval(() => {
+    if (params.controller.paused || params.controller.cancelled) {
+      totalAbort.abort(new Error(params.controller.cancelled ? 'JOB_CANCELLED' : 'JOB_PAUSED'));
+    }
+  }, 250);
+
+  try {
+    if (params.controller.paused || params.controller.cancelled) {
+      throw new Error(params.controller.cancelled ? 'JOB_CANCELLED' : 'JOB_PAUSED');
+    }
+
+    const payload = {
+      model: KIRA_MODEL_ID,
+      stream: true,
+      temperature: 0.3,
+      reasoning_effort: getKiraReasoningEffort(),
+      messages: [
+        { role: 'system', content: params.systemPrompt },
+        { role: 'user', content: params.userPrompt },
+      ],
+    };
+
+    const res = await fetch(endpointUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream, application/json',
+        'User-Agent': 'aistudio-build',
+      },
+      body: JSON.stringify(payload),
+      signal: totalAbort.signal,
+    });
+
+    connected = true;
+    clearTimeout(connectTimer);
+
+    if (!res.ok) {
+      const errBytes = await res.arrayBuffer().catch(() => new ArrayBuffer(0));
+      const errBody = new TextDecoder('utf-8').decode(errBytes);
+      if (res.status === 401 || res.status === 403) {
+        throw new KiraFatalConfigError(
+          'Poop💩 (beta) translation engine API credentials are invalid or unauthorized.'
+        );
+      }
+      const transientErr = new Error(errBody || `HTTP ${res.status}`) as Error & { httpStatus?: number };
+      transientErr.httpStatus = res.status;
+      throw transientErr;
+    }
+
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (!contentType.includes('text/event-stream')) {
+      const bytes = await res.arrayBuffer();
+      const rawJsonText = new TextDecoder('utf-8').decode(bytes);
+      const parsed = JSON.parse(rawJsonText) as {
+        choices?: Array<{ message?: { content?: string | null } }>;
+      };
+      const content = typeof parsed?.choices?.[0]?.message?.content === 'string'
+        ? parsed.choices[0].message.content
+        : '';
+      if (!content.trim()) {
+        throw new Error('Empty response returned by Poop💩 (beta) translation engine.');
+      }
+      return content;
+    }
+
+    if (!res.body) {
+      throw new Error('Empty SSE stream body returned by Poop💩 (beta) translation engine.');
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let lineBuffer = '';
+    let accumulatedContent = '';
+    let sawDone = false;
+
+    const processLine = (rawLine: string) => {
+      const line = rawLine.replace(/\r$/, '');
+      if (!line.startsWith('data:')) return;
+      const dataStr = line.slice(5).trim();
+      if (!dataStr) return;
+      if (dataStr === '[DONE]') {
+        sawDone = true;
+        return;
+      }
+      try {
+        const chunk = JSON.parse(dataStr) as {
+          choices?: Array<{
+            delta?: { content?: unknown };
+            message?: { content?: unknown };
+          }>;
+        };
+        const deltaContent = chunk?.choices?.[0]?.delta?.content;
+        if (typeof deltaContent === 'string' && deltaContent.length > 0) {
+          accumulatedContent += deltaContent;
+        } else if (typeof chunk?.choices?.[0]?.message?.content === 'string') {
+          accumulatedContent += chunk.choices[0].message.content;
+        }
+      } catch {
+        // Ignore non-JSON/comment SSE frames or partial metadata
+      }
+    };
+
+    while (!sawDone) {
+      if (params.controller.paused || params.controller.cancelled) {
+        await reader.cancel().catch(() => {});
+        throw new Error(params.controller.cancelled ? 'JOB_CANCELLED' : 'JOB_PAUSED');
+      }
+      const { value, done } = await reader.read();
+      if (done) break;
+      lineBuffer += decoder.decode(value, { stream: true });
+
+      let nlIdx = lineBuffer.indexOf('\n');
+      while (nlIdx !== -1) {
+        const line = lineBuffer.slice(0, nlIdx);
+        lineBuffer = lineBuffer.slice(nlIdx + 1);
+        processLine(line);
+        if (sawDone) break;
+        nlIdx = lineBuffer.indexOf('\n');
+      }
+    }
+
+    lineBuffer += decoder.decode();
+    if (!sawDone && lineBuffer.trim()) {
+      for (const rem of lineBuffer.split('\n')) {
+        processLine(rem);
+        if (sawDone) break;
+      }
+    }
+
+    if (sawDone) {
+      await reader.cancel().catch(() => {});
+    }
+
+    if (!accumulatedContent.trim()) {
+      throw new Error('Empty streamed content from Poop💩 (beta) translation engine.');
+    }
+    return accumulatedContent;
+  } catch (err) {
+    if (params.controller.cancelled) throw new Error('JOB_CANCELLED');
+    if (params.controller.paused) throw new Error('JOB_PAUSED');
+    if (err instanceof KiraFatalConfigError) throw err;
+    if (connectTimedOut) throw new Error('ETIMEDOUT: Poop💩 (beta) connect timeout after 30s');
+    if (totalTimedOut) throw new Error('ETIMEDOUT: Poop💩 (beta) stream timeout after 300s');
+    throw err;
+  } finally {
+    clearTimeout(connectTimer);
+    clearTimeout(totalTimer);
+    clearInterval(pauseWatch);
+  }
+}
+
+async function callKiraWithRetry<T>(params: {
+  controller: { paused: boolean; cancelled: boolean };
+  execute: () => Promise<T>;
+}): Promise<T> {
+  const backoffsMs = [2000, 6000];
+  let lastErr: unknown;
+
+  for (let attempt = 0; attempt <= backoffsMs.length; attempt += 1) {
+    if (params.controller.paused || params.controller.cancelled) {
+      throw new Error(params.controller.cancelled ? 'JOB_CANCELLED' : 'JOB_PAUSED');
+    }
+    try {
+      return await params.execute();
+    } catch (err) {
+      lastErr = err;
+      const msg = err instanceof Error ? err.message : String(err || '');
+      if (msg === 'JOB_PAUSED' || msg === 'JOB_CANCELLED' || err instanceof KiraFatalConfigError) {
+        throw err;
+      }
+      if (attempt < backoffsMs.length) {
+        const jitterMs = Math.floor(Math.random() * 600);
+        await sleepMs(backoffsMs[attempt] + jitterMs);
+        continue;
+      }
+    }
+  }
+
+  throw lastErr instanceof Error ? lastErr : new Error('Poop💩 (beta) translation request failed.');
+}
+
 async function callLlmEngine(params: {
   tier: 'pro' | 'lite_pro' | 'spitze' | 'bunny';
   systemInstruction: string;
@@ -1217,6 +1720,84 @@ async function generateBookContextPass1(params: {
     };
   }
 
+  if (params.tier === 'poop') {
+    const emptyFallback: BookContext = {
+      translatedTitle: params.title,
+      summary: '',
+      characters: [],
+      glossary: [],
+      styleGuidelines: '',
+    };
+    const prompt = [
+      `Analyze the opening material of this book (${params.sourceLanguage} -> ${params.targetLanguage}) and build a consistent Book Context & Glossary.`,
+      `Title: ${params.title}`,
+      `Author: ${params.author}`,
+      `Opening Excerpt:\n${params.sampleExcerpt}`,
+      '',
+      'Return ONLY valid JSON with this exact shape:',
+      '{',
+      '  "translatedTitle": "translated book title in target language",',
+      '  "summary": "2-3 sentence literary summary",',
+      '  "characters": [{ "name": "original name", "translatedName": "target name keeping honorifics", "role": "short role + (f)/(m) if clear", "speechStyle": "tone/register" }],',
+      '  "glossary": [{ "source": "key term/place/magic/item", "target": "canonical target translation", "note": "context note" }],',
+      '  "styleGuidelines": "prose tone, dialogue register, honorifics handling"',
+      '}',
+    ].join('\n');
+
+    try {
+      const rawText = await callKiraWithRetry({
+        controller: params.controller,
+        execute: async () => {
+          const text = await callKiraStreamingOnce({
+            systemPrompt: `You extract a consistent literary glossary and character list for translating into ${params.targetLanguage}. Output ONLY valid JSON.`,
+            userPrompt: prompt,
+            controller: params.controller,
+          });
+          const extracted = extractFirstJsonObject(text);
+          if (!extracted) throw new Error('Invalid Pass-1 JSON');
+          JSON.parse(extracted);
+          return extracted;
+        },
+      });
+      const parsed = JSON.parse(rawText) as Partial<BookContext>;
+      return {
+        translatedTitle:
+          typeof parsed.translatedTitle === 'string' && parsed.translatedTitle.trim()
+            ? parsed.translatedTitle.trim()
+            : params.title,
+        summary: typeof parsed.summary === 'string' ? parsed.summary.trim() : '',
+        characters: Array.isArray(parsed.characters)
+          ? parsed.characters
+              .filter((c) => c && typeof c.name === 'string')
+              .map((c) => ({
+                name: String(c.name || ''),
+                translatedName: String(c.translatedName || c.name || ''),
+                role: String(c.role || ''),
+                speechStyle: String(c.speechStyle || ''),
+              }))
+          : [],
+        glossary: Array.isArray(parsed.glossary)
+          ? parsed.glossary
+              .filter((g) => g && typeof g.source === 'string')
+              .map((g) => ({
+                source: String(g.source || ''),
+                target: String(g.target || ''),
+                note: String(g.note || ''),
+              }))
+          : [],
+        styleGuidelines: typeof parsed.styleGuidelines === 'string' ? parsed.styleGuidelines.trim() : '',
+      };
+    } catch (err) {
+      if (
+        err instanceof KiraFatalConfigError ||
+        (err instanceof Error && (err.message === 'JOB_PAUSED' || err.message === 'JOB_CANCELLED'))
+      ) {
+        throw err;
+      }
+      return emptyFallback;
+    }
+  }
+
   const systemInstruction = [
     `You are an elite literary translator and terminology architect translating "${params.title}" into ${params.targetLanguage}.`,
     getHonorificInstructions(params.targetLanguage),
@@ -1283,7 +1864,9 @@ async function enrichGlossaryForChapter(params: {
   existingContext: BookContext;
   controller: { paused: boolean; cancelled: boolean };
 }): Promise<BookContext> {
-  if (params.tier === 'lite_max' || !params.chapterSample.trim()) return params.existingContext;
+  if (params.tier === 'lite_max' || params.tier === 'poop' || !params.chapterSample.trim()) {
+    return params.existingContext;
+  }
   const knownTerms = new Set([
     ...params.existingContext.characters.map((c) => c.name.toLowerCase()),
     ...params.existingContext.glossary.map((g) => g.source.toLowerCase()),
@@ -1564,6 +2147,271 @@ function persistJobProgressToDb(jobId: string, checkpoint: CheckpointFile, extra
   return db.prepare('SELECT * FROM translate_jobs WHERE id = ?').get(jobId) as unknown as TranslateJobRow;
 }
 
+function buildKiraUserPrompt(params: {
+  targetLanguage: SupportedLanguage;
+  continuity: { source: string; translated: string }[];
+  items: { id: string; text: string }[];
+}): string {
+  const prevLines =
+    params.continuity.length > 0
+      ? params.continuity
+          .slice(-3)
+          .map((c) => `${c.source}\n→ ${c.translated}`)
+          .join('\n')
+      : 'none';
+
+  return [
+    'Previous context (DO NOT translate, for continuity only):',
+    prevLines,
+    '',
+    `Translate the following paragraphs into ${params.targetLanguage}.`,
+    'Return ONLY: {"t":[{"id":"...","text":"..."}]}, same ids, same order.',
+    JSON.stringify({ p: params.items }),
+  ].join('\n');
+}
+
+async function runKiraBookTranslation(params: {
+  jobId: string;
+  row: TranslateJobRow;
+  checkpoint: CheckpointFile;
+  targetLanguage: SupportedLanguage;
+  controller: { paused: boolean; cancelled: boolean };
+}): Promise<void> {
+  const { jobId, row, checkpoint, targetLanguage, controller } = params;
+  const glossaryText = buildKiraGlossaryBlock(checkpoint.bookContext);
+  const systemPrompt = buildKiraSystemPrompt(targetLanguage, glossaryText);
+
+  type SegPointer = { chIdx: number; segIdx: number };
+  const pending: SegPointer[] = [];
+
+  for (let chIdx = 0; chIdx < checkpoint.chapters.length; chIdx += 1) {
+    const ch = checkpoint.chapters[chIdx];
+    for (let segIdx = 0; segIdx < ch.segments.length; segIdx += 1) {
+      const seg = ch.segments[segIdx];
+      if (seg.translatedHtml === null) {
+        const cleanPlain = (seg.plainText || stripRubyFurigana(seg.sourceHtml).replace(/<[^>]+>/g, '')).trim();
+        if (!cleanPlain) {
+          seg.translatedHtml = seg.sourceHtml;
+        } else {
+          pending.push({ chIdx, segIdx });
+        }
+      }
+    }
+  }
+
+  if (pending.length === 0) {
+    return;
+  }
+
+  // Mark chapters with pending segments as translating
+  for (const ch of checkpoint.chapters) {
+    const rem = ch.segments.filter((s) => s.translatedHtml === null).length;
+    ch.status = rem === 0 ? 'done' : 'translating';
+  }
+  const initRow = persistJobProgressToDb(jobId, checkpoint, {
+    status: 'running',
+    phase: 'translating',
+    errorMessage: null,
+    engineTier: 'poop',
+  });
+  broadcastJobEvent(jobId, 'progress', serializeJobSummary(initRow, checkpoint));
+
+  const configuredConcurrency = getKiraConcurrency();
+  const workerCount = Math.min(configuredConcurrency, Math.max(1, pending.length));
+  const sliceSize = Math.ceil(pending.length / workerCount);
+
+  let lastBroadcastAt = 0;
+  const persistCheckpointProgress = (forceBroadcast = false) => {
+    writeCheckpointAtomic(jobId, checkpoint);
+    const updated = persistJobProgressToDb(jobId, checkpoint, {
+      status: 'running',
+      phase: 'translating',
+      errorMessage: null,
+      engineTier: 'poop',
+    });
+    const now = Date.now();
+    if (forceBroadcast || now - lastBroadcastAt >= 450) {
+      lastBroadcastAt = now;
+      broadcastJobEvent(jobId, 'progress', serializeJobSummary(updated, checkpoint));
+    }
+  };
+
+  const runWorker = async (slice: SegPointer[]): Promise<void> => {
+    if (slice.length === 0) return;
+
+    // Seed continuity from up to 3 preceding paragraphs before slice[0]
+    const continuity: { source: string; translated: string }[] = [];
+    const first = slice[0];
+    const firstCh = checkpoint.chapters[first.chIdx];
+    for (let prevIdx = Math.max(0, first.segIdx - 3); prevIdx < first.segIdx; prevIdx += 1) {
+      const prevSeg = firstCh.segments[prevIdx];
+      const trPlain = prevSeg.translatedHtml ? prevSeg.translatedHtml.replace(/<[^>]+>/g, '').trim() : '';
+      if (prevSeg.plainText.trim() && trPlain) {
+        continuity.push({ source: prevSeg.plainText.trim(), translated: trPlain });
+      }
+    }
+
+    let cursor = 0;
+    while (cursor < slice.length) {
+      if (controller.paused || controller.cancelled) {
+        throw new Error(controller.cancelled ? 'JOB_CANCELLED' : 'JOB_PAUSED');
+      }
+
+      const freshAccess = getDeviceActiveAccess(row.owner_device_hash);
+      if (!freshAccess.unlocked || !freshAccess.tier) {
+        throw new Error('ACCESS_EXPIRED');
+      }
+
+      // Build batch of at most 3 contiguous paragraphs within the same chapter
+      const batchPtrs: SegPointer[] = [];
+      const currentChIdx = slice[cursor].chIdx;
+      while (cursor < slice.length && batchPtrs.length < 3 && slice[cursor].chIdx === currentChIdx) {
+        batchPtrs.push(slice[cursor]);
+        cursor += 1;
+      }
+
+      // Reset continuity when entering a brand new chapter boundary inside this slice
+      if (batchPtrs[0].segIdx === 0 && continuity.length > 0 && batchPtrs[0] !== slice[0]) {
+        continuity.length = 0;
+      }
+
+      const batchItems = batchPtrs.map((ptr) => {
+        const seg = checkpoint.chapters[ptr.chIdx].segments[ptr.segIdx];
+        const sourceText = stripRubyFurigana(seg.plainText || seg.sourceHtml)
+          .replace(/<[^>]+>/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        return {
+          ptr,
+          seg,
+          id: `${ptr.chIdx}_${seg.index}`,
+          sourceText,
+        };
+      });
+
+      const translateOneItemAlone = async (item: (typeof batchItems)[number]): Promise<void> => {
+        if (controller.paused || controller.cancelled) {
+          throw new Error(controller.cancelled ? 'JOB_CANCELLED' : 'JOB_PAUSED');
+        }
+        try {
+          const singleTranslations = await callKiraWithRetry({
+            controller,
+            execute: async () => {
+              const userPrompt = buildKiraUserPrompt({
+                targetLanguage,
+                continuity,
+                items: [{ id: item.id, text: item.sourceText }],
+              });
+              const raw = await callKiraStreamingOnce({
+                systemPrompt,
+                userPrompt,
+                controller,
+              });
+              const check = validateAndParseKiraBatch(
+                raw,
+                [{ id: item.id, sourceText: item.sourceText }],
+                targetLanguage
+              );
+              if (!check.ok) {
+                throw new Error(`Validation failed: ${check.reason}`);
+              }
+              return check.translations;
+            },
+          });
+
+          const trText = singleTranslations.get(item.id) || '';
+          item.seg.translatedHtml = sanitizeTranslatedInlineHtml(trText);
+          (item.seg as EpubSegment).failed = false;
+          continuity.push({ source: item.sourceText, translated: trText });
+          if (continuity.length > 3) continuity.shift();
+        } catch (singleErr) {
+          if (
+            singleErr instanceof KiraFatalConfigError ||
+            (singleErr instanceof Error &&
+              (singleErr.message === 'JOB_PAUSED' || singleErr.message === 'JOB_CANCELLED'))
+          ) {
+            throw singleErr;
+          }
+          // Rule §2.7: If a single paragraph still fails, mark failed, keep original text, and continue
+          console.warn(
+            `[translate-poop] Single paragraph ${item.id} failed after retries, keeping original:`,
+            singleErr instanceof Error ? singleErr.message : singleErr
+          );
+          (item.seg as EpubSegment).failed = true;
+          item.seg.translatedHtml = '';
+        }
+      };
+
+      if (batchItems.length === 1) {
+        await translateOneItemAlone(batchItems[0]);
+      } else {
+        try {
+          const batchTranslations = await callKiraWithRetry({
+            controller,
+            execute: async () => {
+              const userPrompt = buildKiraUserPrompt({
+                targetLanguage,
+                continuity,
+                items: batchItems.map((it) => ({ id: it.id, text: it.sourceText })),
+              });
+              const raw = await callKiraStreamingOnce({
+                systemPrompt,
+                userPrompt,
+                controller,
+              });
+              const check = validateAndParseKiraBatch(
+                raw,
+                batchItems.map((it) => ({ id: it.id, sourceText: it.sourceText })),
+                targetLanguage
+              );
+              if (!check.ok) {
+                throw new Error(`Validation failed: ${check.reason}`);
+              }
+              return check.translations;
+            },
+          });
+
+          for (const item of batchItems) {
+            const trText = batchTranslations.get(item.id) || '';
+            item.seg.translatedHtml = sanitizeTranslatedInlineHtml(trText);
+            (item.seg as EpubSegment).failed = false;
+            continuity.push({ source: item.sourceText, translated: trText });
+            if (continuity.length > 3) continuity.shift();
+          }
+        } catch (batchErr) {
+          if (
+            batchErr instanceof KiraFatalConfigError ||
+            (batchErr instanceof Error &&
+              (batchErr.message === 'JOB_PAUSED' || batchErr.message === 'JOB_CANCELLED'))
+          ) {
+            throw batchErr;
+          }
+          // Rule §2.7: If 3-paragraph batch still fails or fails validation, retry each paragraph alone
+          for (const item of batchItems) {
+            await translateOneItemAlone(item);
+          }
+        }
+      }
+
+      persistCheckpointProgress(false);
+    }
+  };
+
+  const slices: SegPointer[][] = [];
+  for (let w = 0; w < workerCount; w += 1) {
+    const slice = pending.slice(w * sliceSize, (w + 1) * sliceSize);
+    if (slice.length > 0) slices.push(slice);
+  }
+
+  await Promise.all(slices.map((slice) => runWorker(slice)));
+
+  for (const ch of checkpoint.chapters) {
+    const remaining = ch.segments.filter((s) => s.translatedHtml === null).length;
+    if (remaining === 0) ch.status = 'done';
+  }
+  persistCheckpointProgress(true);
+}
+
 async function runWithAutoResume(jobId: string): Promise<void> {
   const existingCtrl = activeJobControllers.get(jobId);
   if (existingCtrl?.running) return;
@@ -1638,52 +2486,22 @@ async function runWithAutoResume(jobId: string): Promise<void> {
       broadcastJobEvent(jobId, 'context', serializeJobSummary(postCtxRow, checkpoint));
     }
 
-    // Pass 2: Sequential chapter-by-chapter & batch translation (concurrency = 1)
-    for (let chIdx = 0; chIdx < checkpoint.chapters.length; chIdx += 1) {
-      const chapter = checkpoint.chapters[chIdx];
-      const untranslatedCount = chapter.segments.filter((s) => s.translatedHtml === null).length;
-      if (untranslatedCount === 0) {
-        chapter.status = 'done';
-        continue;
-      }
-
-      if (controller.paused || controller.cancelled) {
-        throw new Error(controller.cancelled ? 'JOB_CANCELLED' : 'JOB_PAUSED');
-      }
-
-      const freshAccess = getDeviceActiveAccess(row.owner_device_hash);
-      if (!freshAccess.unlocked || !freshAccess.tier) {
-        throw new Error('ACCESS_EXPIRED');
-      }
-
-      chapter.status = 'translating';
-      const startChRow = persistJobProgressToDb(jobId, checkpoint, {
-        status: 'running',
-        phase: 'translating',
-        errorMessage: null,
-        engineTier: freshAccess.tier,
+    // Pass 2: Strictly isolated Kira worker pipeline ONLY for 'poop' tier
+    if (tier === 'poop') {
+      await runKiraBookTranslation({
+        jobId,
+        row,
+        checkpoint,
+        targetLanguage,
+        controller,
       });
-      broadcastJobEvent(jobId, 'progress', serializeJobSummary(startChRow, checkpoint));
-
-      // Per-chapter dynamic glossary enrichment if beyond chapter 0
-      if (chIdx > 0 && chapter.translatedCount === 0) {
-        const chapterSample = chapter.segments.slice(0, 14).map((s) => s.plainText).join('\n');
-        checkpoint.bookContext = await enrichGlossaryForChapter({
-          tier: freshAccess.tier,
-          targetLanguage,
-          chapterTitle: chapter.title,
-          chapterSample,
-          existingContext: checkpoint.bookContext,
-          controller,
-        });
-        writeCheckpointAtomic(jobId, checkpoint);
-      }
-
-      // Build batches of pending segments (~10 paragraphs or ~2800 chars max per request)
-      let i = 0;
-      while (i < chapter.segments.length) {
-        if (chapter.segments[i].translatedHtml !== null) {
-          i += 1;
+    } else {
+      // Pass 2: Sequential chapter-by-chapter & batch translation (existing engines unchanged)
+      for (let chIdx = 0; chIdx < checkpoint.chapters.length; chIdx += 1) {
+        const chapter = checkpoint.chapters[chIdx];
+        const untranslatedCount = chapter.segments.filter((s) => s.translatedHtml === null).length;
+        if (untranslatedCount === 0) {
+          chapter.status = 'done';
           continue;
         }
 
@@ -1691,75 +2509,131 @@ async function runWithAutoResume(jobId: string): Promise<void> {
           throw new Error(controller.cancelled ? 'JOB_CANCELLED' : 'JOB_PAUSED');
         }
 
-        const stepAccess = getDeviceActiveAccess(row.owner_device_hash);
-        if (!stepAccess.unlocked || !stepAccess.tier) {
+        const freshAccess = getDeviceActiveAccess(row.owner_device_hash);
+        if (!freshAccess.unlocked || !freshAccess.tier) {
           throw new Error('ACCESS_EXPIRED');
         }
-
-        const batchStart = i;
-        const batch: { localIdx: number; segIdx: number; sourceHtml: string }[] = [];
-        const maxBatchItems = stepAccess.tier === 'spitze' ? 6 : 10;
-        const maxBatchChars = stepAccess.tier === 'spitze' ? 1600 : 2800;
-        let charBudget = 0;
-        while (i < chapter.segments.length && batch.length < maxBatchItems && charBudget < maxBatchChars) {
-          const seg = chapter.segments[i];
-          if (seg.translatedHtml !== null) break;
-          batch.push({
-            localIdx: batch.length,
-            segIdx: i,
-            sourceHtml: seg.sourceHtml,
+        if (freshAccess.tier === 'poop') {
+          await runKiraBookTranslation({
+            jobId,
+            row,
+            checkpoint,
+            targetLanguage,
+            controller,
           });
-          charBudget += seg.plainText.length;
-          i += 1;
+          break;
         }
 
-        // 2 preceding continuity paragraphs for literary flow
-        const continuitySegments: { source: string; translated: string | null }[] = [];
-        for (let prevIdx = Math.max(0, batchStart - 2); prevIdx < batchStart; prevIdx += 1) {
-          const prevSeg = chapter.segments[prevIdx];
-          continuitySegments.push({
-            source: prevSeg.plainText,
-            translated: prevSeg.translatedHtml ? prevSeg.translatedHtml.replace(/<[^>]+>/g, '') : null,
-          });
-        }
-
-        const translatedMap = await translateBatchSegments({
-          tier: stepAccess.tier,
-          sourceLanguage,
-          targetLanguage,
-          bookContext: checkpoint.bookContext,
-          chapterTitle: chapter.title,
-          continuitySegments,
-          batchSegments: batch.map((b) => ({ localIdx: b.localIdx, sourceHtml: b.sourceHtml })),
-          controller,
-        });
-
-        for (const item of batch) {
-          const tr = translatedMap.get(item.localIdx);
-          if (tr) {
-            chapter.segments[item.segIdx].translatedHtml = tr;
-          }
-        }
-
-        writeCheckpointAtomic(jobId, checkpoint);
-        const batchRow = persistJobProgressToDb(jobId, checkpoint, {
+        chapter.status = 'translating';
+        const startChRow = persistJobProgressToDb(jobId, checkpoint, {
           status: 'running',
           phase: 'translating',
           errorMessage: null,
+          engineTier: freshAccess.tier,
         });
-        broadcastJobEvent(jobId, 'progress', serializeJobSummary(batchRow, checkpoint));
-        if (stepAccess.tier === 'spitze' && i < chapter.segments.length) {
-          await sleepMs(250);
+        broadcastJobEvent(jobId, 'progress', serializeJobSummary(startChRow, checkpoint));
+
+        // Per-chapter dynamic glossary enrichment if beyond chapter 0
+        if (chIdx > 0 && chapter.translatedCount === 0) {
+          const chapterSample = chapter.segments.slice(0, 14).map((s) => s.plainText).join('\n');
+          checkpoint.bookContext = await enrichGlossaryForChapter({
+            tier: freshAccess.tier,
+            targetLanguage,
+            chapterTitle: chapter.title,
+            chapterSample,
+            existingContext: checkpoint.bookContext,
+            controller,
+          });
+          writeCheckpointAtomic(jobId, checkpoint);
+        }
+
+        // Build batches of pending segments (~10 paragraphs or ~2800 chars max per request)
+        let i = 0;
+        while (i < chapter.segments.length) {
+          if (chapter.segments[i].translatedHtml !== null) {
+            i += 1;
+            continue;
+          }
+
+          if (controller.paused || controller.cancelled) {
+            throw new Error(controller.cancelled ? 'JOB_CANCELLED' : 'JOB_PAUSED');
+          }
+
+          const stepAccess = getDeviceActiveAccess(row.owner_device_hash);
+          if (!stepAccess.unlocked || !stepAccess.tier) {
+            throw new Error('ACCESS_EXPIRED');
+          }
+          if (stepAccess.tier === 'poop') {
+            break;
+          }
+
+          const batchStart = i;
+          const batch: { localIdx: number; segIdx: number; sourceHtml: string }[] = [];
+          const maxBatchItems = stepAccess.tier === 'spitze' ? 6 : 10;
+          const maxBatchChars = stepAccess.tier === 'spitze' ? 1600 : 2800;
+          let charBudget = 0;
+          while (i < chapter.segments.length && batch.length < maxBatchItems && charBudget < maxBatchChars) {
+            const seg = chapter.segments[i];
+            if (seg.translatedHtml !== null) break;
+            batch.push({
+              localIdx: batch.length,
+              segIdx: i,
+              sourceHtml: seg.sourceHtml,
+            });
+            charBudget += seg.plainText.length;
+            i += 1;
+          }
+
+          // 2 preceding continuity paragraphs for literary flow
+          const continuitySegments: { source: string; translated: string | null }[] = [];
+          for (let prevIdx = Math.max(0, batchStart - 2); prevIdx < batchStart; prevIdx += 1) {
+            const prevSeg = chapter.segments[prevIdx];
+            continuitySegments.push({
+              source: prevSeg.plainText,
+              translated: prevSeg.translatedHtml ? prevSeg.translatedHtml.replace(/<[^>]+>/g, '') : null,
+            });
+          }
+
+          const translatedMap = await translateBatchSegments({
+            tier: stepAccess.tier,
+            sourceLanguage,
+            targetLanguage,
+            bookContext: checkpoint.bookContext,
+            chapterTitle: chapter.title,
+            continuitySegments,
+            batchSegments: batch.map((b) => ({ localIdx: b.localIdx, sourceHtml: b.sourceHtml })),
+            controller,
+          });
+
+          for (const item of batch) {
+            const tr = translatedMap.get(item.localIdx);
+            if (tr) {
+              chapter.segments[item.segIdx].translatedHtml = tr;
+            }
+          }
+
+          writeCheckpointAtomic(jobId, checkpoint);
+          const batchRow = persistJobProgressToDb(jobId, checkpoint, {
+            status: 'running',
+            phase: 'translating',
+            errorMessage: null,
+          });
+          broadcastJobEvent(jobId, 'progress', serializeJobSummary(batchRow, checkpoint));
+          if (stepAccess.tier === 'spitze' && i < chapter.segments.length) {
+            await sleepMs(250);
+          }
+        }
+
+        if (chapter.segments.every((s) => s.translatedHtml !== null)) {
+          chapter.status = 'done';
+          writeCheckpointAtomic(jobId, checkpoint);
+          const chDoneRow = persistJobProgressToDb(jobId, checkpoint, {
+            status: 'running',
+            phase: 'translating',
+          });
+          broadcastJobEvent(jobId, 'chapter_done', serializeJobSummary(chDoneRow, checkpoint));
         }
       }
-
-      chapter.status = 'done';
-      writeCheckpointAtomic(jobId, checkpoint);
-      const chDoneRow = persistJobProgressToDb(jobId, checkpoint, {
-        status: 'running',
-        phase: 'translating',
-      });
-      broadcastJobEvent(jobId, 'chapter_done', serializeJobSummary(chDoneRow, checkpoint));
     }
 
     // Packaging real EPUB archive
@@ -2104,8 +2978,9 @@ export function createTranslateRouter(): express.Router {
     res.json(access);
   });
 
-  router.post('/redeem', rateLimit('translate_redeem', 25, 10 * 60 * 1000), (req, res) => {
+  router.post('/redeem', rateLimit('translate_redeem', 25, 10 * 60 * 1000), async (req, res) => {
     const deviceHash = getOrProvisionDeviceHash(req, res);
+    const currentUserId = await getAuthenticatedUserId(req);
     const rawCode = typeof req.body?.code === 'string' ? req.body.code.trim().toUpperCase() : '';
     if (!rawCode || rawCode.length < 4 || rawCode.length > 64) {
       res.status(400).json({ error: 'Please enter a valid access code.' });
@@ -2119,6 +2994,14 @@ export function createTranslateRouter(): express.Router {
     if (!row) {
       res.status(404).json({ error: 'Access code not found.' });
       return;
+    }
+    if (row.assigned_user_id) {
+      if (!currentUserId || !timingSafeEqualStr(row.assigned_user_id, currentUserId)) {
+        res.status(403).json({
+          error: 'This daily Poop💩 (beta) key belongs to another account. Ask Miko for your own daily key!',
+        });
+        return;
+      }
     }
     if (row.status === 'draft') {
       res.status(403).json({ error: 'This access code is currently in Draft status and not active yet.' });
@@ -2161,6 +3044,42 @@ export function createTranslateRouter(): express.Router {
     broadcastDeviceAccessEvent(deviceHash);
     res.json({ ok: true, access });
   });
+
+  // Daily free "Poop💩 (beta)" key status & issuance via Miko (1/day/user: 1h Basic, 2h Premium)
+  router.get('/daily-poop-key', async (req, res) => {
+    const userId = await getAuthenticatedUserId(req);
+    if (!userId) {
+      res.status(401).json({ error: 'Sign in required to view your daily Poop💩 (beta) key.' });
+      return;
+    }
+    res.json(getDailyPoopKeyStatus(userId));
+  });
+
+  router.post(
+    '/daily-poop-key',
+    rateLimit('translate_daily_poop', 20, 10 * 60 * 1000),
+    async (req, res) => {
+      const userId = await getAuthenticatedUserId(req);
+      if (!userId) {
+        res.status(401).json({
+          error: 'Please sign in to ask Miko for your daily free Poop💩 (beta) translation key.',
+        });
+        return;
+      }
+
+      const result = claimOrGetDailyPoopKey(userId);
+      try {
+        const companionMod = await import('./companion.ts');
+        await companionMod.deliverDailyPoopKeyMessageToUser(userId, result);
+      } catch (err) {
+        console.warn(
+          '[translate-poop] Miko chat delivery warning:',
+          err instanceof Error ? err.message : err
+        );
+      }
+      res.json(result);
+    }
+  );
 
   // Device-scoped SSE stream for live access-code countdown sync (+Time updates)
   router.get('/access-events', (req, res) => {
@@ -2627,11 +3546,197 @@ export function createTranslateRouter(): express.Router {
 // ADMIN ROUTER (/api/khuljasimsim/translate/*)
 // ============================================================================
 
-function generateHumanReadableCode(): string {
+function generateHumanReadableCode(prefix = 'ITR'): string {
   const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   const pick = (len: number) =>
     Array.from({ length: len }, () => alphabet[crypto.randomInt(0, alphabet.length)]).join('');
-  return `ITR-${pick(4)}-${pick(4)}`;
+  return `${prefix}-${pick(4)}-${pick(4)}`;
+}
+
+export interface DailyPoopKeyStatus {
+  claimDay: string;
+  claimedToday: boolean;
+  claimedNow: boolean;
+  alreadyClaimed: boolean;
+  code: string | null;
+  codeId: string | null;
+  tier: 'poop';
+  tierLabel: string;
+  durationMinutes: number;
+  isPremium: boolean;
+  redeemed: boolean;
+  redeemedAt: string | null;
+  expiresAt: string | null;
+  isExpired: boolean;
+  remainingSeconds: number;
+  nextResetAt: string;
+}
+
+function getUtcDayBounds(nowMs = Date.now()): { claimDay: string; nextResetAt: string } {
+  const d = new Date(nowMs);
+  const claimDay = d.toISOString().slice(0, 10);
+  const nextDayStartMs = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 0, 0, 0, 0);
+  return {
+    claimDay,
+    nextResetAt: new Date(nextDayStartMs).toISOString(),
+  };
+}
+
+interface DailyPoopClaimRow {
+  id: string;
+  user_id: string;
+  claim_day: string;
+  code_id: string;
+  code: string;
+  duration_minutes: number;
+  is_premium_at_claim: number;
+  created_at: string;
+}
+
+function hydrateDailyPoopClaimStatus(
+  userId: string,
+  claim: DailyPoopClaimRow | undefined,
+  flags: { claimedNow: boolean; alreadyClaimed: boolean }
+): DailyPoopKeyStatus {
+  const nowMs = Date.now();
+  const { claimDay, nextResetAt } = getUtcDayBounds(nowMs);
+  const currentPremium = isUserEffectivePremium(userId);
+
+  if (!claim) {
+    return {
+      claimDay,
+      claimedToday: false,
+      claimedNow: false,
+      alreadyClaimed: false,
+      code: null,
+      codeId: null,
+      tier: 'poop',
+      tierLabel: TIER_PUBLIC_LABELS.poop,
+      durationMinutes: currentPremium ? 120 : 60,
+      isPremium: currentPremium,
+      redeemed: false,
+      redeemedAt: null,
+      expiresAt: null,
+      isExpired: false,
+      remainingSeconds: 0,
+      nextResetAt,
+    };
+  }
+
+  const codeRow = db
+    .prepare('SELECT * FROM translate_access_codes WHERE id = ?')
+    .get(claim.code_id) as unknown as TranslateCodeRow | undefined;
+
+  const expMs = codeRow?.expires_at ? Date.parse(codeRow.expires_at) : null;
+  const isExpired = Boolean(expMs && Number.isFinite(expMs) && expMs <= nowMs) || codeRow?.status === 'revoked';
+  const remainingSeconds =
+    expMs && Number.isFinite(expMs) && expMs > nowMs && codeRow?.status === 'live'
+      ? Math.max(0, Math.floor((expMs - nowMs) / 1000))
+      : 0;
+
+  return {
+    claimDay: claim.claim_day,
+    claimedToday: true,
+    claimedNow: flags.claimedNow,
+    alreadyClaimed: flags.alreadyClaimed,
+    code: codeRow?.code || claim.code,
+    codeId: claim.code_id,
+    tier: 'poop',
+    tierLabel: TIER_PUBLIC_LABELS.poop,
+    durationMinutes: codeRow?.duration_minutes ?? claim.duration_minutes,
+    isPremium: Boolean(claim.is_premium_at_claim) || currentPremium,
+    redeemed: Boolean(codeRow?.redeemed_at || codeRow?.redeemed_by_device_hash),
+    redeemedAt: codeRow?.redeemed_at || null,
+    expiresAt: codeRow?.expires_at || null,
+    isExpired,
+    remainingSeconds,
+    nextResetAt,
+  };
+}
+
+export function getDailyPoopKeyStatus(userId: string): DailyPoopKeyStatus {
+  const { claimDay } = getUtcDayBounds();
+  const claim = db
+    .prepare('SELECT * FROM translate_poop_daily_claims WHERE user_id = ? AND claim_day = ?')
+    .get(userId, claimDay) as unknown as DailyPoopClaimRow | undefined;
+  return hydrateDailyPoopClaimStatus(userId, claim, {
+    claimedNow: false,
+    alreadyClaimed: Boolean(claim),
+  });
+}
+
+export function claimOrGetDailyPoopKey(userId: string): DailyPoopKeyStatus {
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const { claimDay } = getUtcDayBounds(nowMs);
+  const isPremium = isUserEffectivePremium(userId);
+  const durationMinutes = isPremium ? 120 : 60;
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const existing = db
+      .prepare('SELECT * FROM translate_poop_daily_claims WHERE user_id = ? AND claim_day = ?')
+      .get(userId, claimDay) as unknown as DailyPoopClaimRow | undefined;
+
+    if (existing) {
+      db.exec('COMMIT');
+      return hydrateDailyPoopClaimStatus(userId, existing, {
+        claimedNow: false,
+        alreadyClaimed: true,
+      });
+    }
+
+    const codeId = crypto.randomUUID();
+    let codeStr = generateHumanReadableCode('POOP');
+    while (db.prepare('SELECT 1 FROM translate_access_codes WHERE code = ?').get(codeStr)) {
+      codeStr = generateHumanReadableCode('POOP');
+    }
+
+    const label = isPremium
+      ? 'Miko Daily Poop💩 (Premium 2h)'
+      : 'Miko Daily Poop💩 (Basic 1h)';
+
+    db.prepare(
+      `INSERT INTO translate_access_codes (
+        id, code, tier, duration_minutes, label, status,
+        redeemed_by_device_hash, redeemed_at, expires_at, assigned_user_id, created_at, updated_at
+      ) VALUES (?, ?, 'poop', ?, ?, 'live', NULL, NULL, NULL, ?, ?, ?)`
+    ).run(codeId, codeStr, durationMinutes, label, userId, nowIso, nowIso);
+
+    const claimId = crypto.randomUUID();
+    db.prepare(
+      `INSERT INTO translate_poop_daily_claims (
+        id, user_id, claim_day, code_id, code, duration_minutes, is_premium_at_claim, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(claimId, userId, claimDay, codeId, codeStr, durationMinutes, isPremium ? 1 : 0, nowIso);
+
+    const createdClaim = db
+      .prepare('SELECT * FROM translate_poop_daily_claims WHERE id = ?')
+      .get(claimId) as unknown as DailyPoopClaimRow;
+
+    db.exec('COMMIT');
+    return hydrateDailyPoopClaimStatus(userId, createdClaim, {
+      claimedNow: true,
+      alreadyClaimed: false,
+    });
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // Ignore rollback failure
+    }
+    // Race-safe fallback if UNIQUE(user_id, claim_day) triggered concurrently
+    const existing = db
+      .prepare('SELECT * FROM translate_poop_daily_claims WHERE user_id = ? AND claim_day = ?')
+      .get(userId, claimDay) as unknown as DailyPoopClaimRow | undefined;
+    if (existing) {
+      return hydrateDailyPoopClaimStatus(userId, existing, {
+        claimedNow: false,
+        alreadyClaimed: true,
+      });
+    }
+    throw err;
+  }
 }
 
 function serializeAdminCode(row: TranslateCodeRow) {
@@ -2675,6 +3780,10 @@ export function createKhuljasimsimTranslateRouter(): express.Router {
         deeplConfigured: Boolean(process.env.DEEPL_API_KEY?.trim()),
         groqTranslateConfigured: Boolean(process.env.GROQ_TRANSLATE_API_KEY?.trim()),
         a2agentConfigured: Boolean(process.env.A2AGENT_API_KEY?.trim()),
+        kiraConfigured: Boolean(
+          process.env.KIRA_API_KEY?.trim() &&
+            (process.env.KIRA_API_URL?.trim() || process.env.KIRA_BASE_URL?.trim())
+        ),
         b2Configured: isB2Configured(),
       },
     });
@@ -2695,15 +3804,17 @@ export function createKhuljasimsimTranslateRouter(): express.Router {
         : 1;
 
     const tier: EngineTier =
-      body.tier === 'bunny'
-        ? 'bunny'
-        : body.tier === 'spitze'
-          ? 'spitze'
-          : body.tier === 'lite_max'
-            ? 'lite_max'
-            : body.tier === 'lite_pro'
-              ? 'lite_pro'
-              : 'pro';
+      body.tier === 'poop'
+        ? 'poop'
+        : body.tier === 'bunny'
+          ? 'bunny'
+          : body.tier === 'spitze'
+            ? 'spitze'
+            : body.tier === 'lite_max'
+              ? 'lite_max'
+              : body.tier === 'lite_pro'
+                ? 'lite_pro'
+                : 'pro';
 
     const durationMinutes =
       typeof body.durationMinutes === 'number' && Number.isFinite(body.durationMinutes)

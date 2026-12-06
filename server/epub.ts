@@ -32,6 +32,7 @@ export interface EpubSegment {
   sourceHtml: string;
   plainText: string;
   translatedHtml: string | null;
+  failed?: boolean;
 }
 
 export interface EpubChapter {

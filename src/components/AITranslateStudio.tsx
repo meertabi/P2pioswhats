@@ -57,11 +57,30 @@ const SUPPORTED_LANGUAGES: SupportedLanguage[] = [
 interface TranslateAccessState {
   unlocked: boolean;
   codeId: string | null;
-  tier: 'pro' | 'lite_pro' | 'lite_max' | 'spitze' | 'bunny' | null;
+  tier: 'pro' | 'lite_pro' | 'lite_max' | 'spitze' | 'bunny' | 'poop' | null;
   tierLabel: string | null;
   expiresAt: string | null;
   remainingSeconds: number;
   label: string | null;
+}
+
+interface DailyPoopKeyStatus {
+  claimDay: string;
+  claimedToday: boolean;
+  claimedNow: boolean;
+  alreadyClaimed: boolean;
+  code: string | null;
+  codeId: string | null;
+  tier: 'poop';
+  tierLabel: string;
+  durationMinutes: number;
+  isPremium: boolean;
+  redeemed: boolean;
+  redeemedAt: string | null;
+  expiresAt: string | null;
+  isExpired: boolean;
+  remainingSeconds: number;
+  nextResetAt: string;
 }
 
 interface BookContext {
@@ -104,7 +123,7 @@ interface TranslateJob {
   sourceLanguage: string;
   targetLanguage: SupportedLanguage;
   mode: 'bilingual' | 'only' | null;
-  engineTier: 'pro' | 'lite_pro' | 'lite_max' | 'spitze' | 'bunny' | null;
+  engineTier: 'pro' | 'lite_pro' | 'lite_max' | 'spitze' | 'bunny' | 'poop' | null;
   engineTierLabel: string | null;
   status: 'parsed' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled';
   phase: string;
@@ -217,6 +236,10 @@ export function AITranslateStudio() {
   const [redeeming, setRedeeming] = useState(false);
   const [showUnlockBox, setShowUnlockBox] = useState(false);
   const [tickNow, setTickNow] = useState(() => Date.now());
+  const [dailyPoop, setDailyPoop] = useState<DailyPoopKeyStatus | null>(null);
+  const [dailyPoopAuthRequired, setDailyPoopAuthRequired] = useState(false);
+  const [claimingDailyPoop, setClaimingDailyPoop] = useState(false);
+  const [copiedDailyPoop, setCopiedDailyPoop] = useState(false);
 
   // Jobs state
   const [jobs, setJobs] = useState<TranslateJob[]>([]);
@@ -238,6 +261,30 @@ export function AITranslateStudio() {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  const refreshDailyPoopStatus = useCallback(async () => {
+    try {
+      const headers = new Headers({ 'X-Requested-With': 'XMLHttpRequest' });
+      const token = getAuthToken();
+      if (token) headers.set('Authorization', `Bearer ${token}`);
+      const res = await fetch('/api/translate/daily-poop-key', {
+        headers,
+        credentials: 'include',
+      });
+      if (res.status === 401) {
+        setDailyPoopAuthRequired(true);
+        setDailyPoop(null);
+        return;
+      }
+      if (res.ok) {
+        const data = (await res.json()) as DailyPoopKeyStatus;
+        setDailyPoopAuthRequired(false);
+        setDailyPoop(data);
+      }
+    } catch {
+      // Non-fatal
+    }
+  }, []);
+
   const loadSessionAndJobs = useCallback(async () => {
     setLoadingJobs(true);
     try {
@@ -251,12 +298,13 @@ export function AITranslateStudio() {
         const detail = await fetchJson<{ job: TranslateJob }>(`/api/translate/jobs/${listRes.jobs[0].id}`);
         setActiveJob(detail.job);
       }
+      void refreshDailyPoopStatus();
     } catch {
       // Non-fatal initial load
     } finally {
       setLoadingJobs(false);
     }
-  }, [activeJob]);
+  }, [activeJob, refreshDailyPoopStatus]);
 
   useEffect(() => {
     void loadSessionAndJobs();
@@ -347,9 +395,8 @@ export function AITranslateStudio() {
 
   const isEffectivelyUnlocked = access.unlocked && liveRemainingSeconds > 0;
 
-  const handleRedeemCode = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const cleaned = codeInput.trim().toUpperCase();
+  const redeemCodeValue = async (rawCode: string) => {
+    const cleaned = rawCode.trim().toUpperCase();
     if (!cleaned) return;
     setRedeeming(true);
     try {
@@ -360,11 +407,74 @@ export function AITranslateStudio() {
       setAccess(res.access);
       setCodeInput('');
       setShowUnlockBox(false);
+      void refreshDailyPoopStatus();
       showToast(`Unlocked ${res.access.tierLabel || 'Pro'} Engine for ${formatTimer(res.access.remainingSeconds)}.`, 'success');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to redeem access code.', 'error');
     } finally {
       setRedeeming(false);
+    }
+  };
+
+  const handleRedeemCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await redeemCodeValue(codeInput);
+  };
+
+  const handleAskMikoDailyPoopKey = async () => {
+    setClaimingDailyPoop(true);
+    try {
+      const headers = new Headers({
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+      });
+      const token = getAuthToken();
+      if (token) headers.set('Authorization', `Bearer ${token}`);
+      const res = await fetch('/api/translate/daily-poop-key', {
+        method: 'POST',
+        headers,
+        credentials: 'include',
+      });
+      if (res.status === 401) {
+        setDailyPoopAuthRequired(true);
+        showToast('Please sign in first to ask Miko for your daily Poop💩 (beta) key.', 'info');
+        return;
+      }
+      if (!res.ok) {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errData.error || 'Unable to request daily key from Miko.');
+      }
+      const data = (await res.json()) as DailyPoopKeyStatus;
+      setDailyPoopAuthRequired(false);
+      setDailyPoop(data);
+      if (data.code && !data.isExpired) {
+        setCodeInput(data.code);
+      }
+      if (data.claimedNow) {
+        showToast(
+          `Miko issued today's Poop💩 (beta) key (${data.durationMinutes >= 120 ? '2 hours' : '1 hour'}) and sent it to your chat!`,
+          'success'
+        );
+      } else if (data.isExpired) {
+        showToast("You already used today's Poop💩 (beta) key. Ask Miko again tomorrow!", 'info');
+      } else {
+        showToast(`Today's Poop💩 (beta) key (${data.code || ''}) is ready!`, 'success');
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to request daily key.', 'error');
+    } finally {
+      setClaimingDailyPoop(false);
+    }
+  };
+
+  const handleCopyDailyPoopCode = async (codeText: string) => {
+    try {
+      await navigator.clipboard.writeText(codeText);
+      setCopiedDailyPoop(true);
+      window.setTimeout(() => setCopiedDailyPoop(false), 1800);
+      showToast(`Copied ${codeText}`, 'success');
+    } catch {
+      showToast('Copy failed. Please enter the code above.', 'error');
     }
   };
 
@@ -607,53 +717,133 @@ export function AITranslateStudio() {
       <div className="max-w-5xl w-full mx-auto px-4 sm:px-6 py-5 space-y-6">
         {/* Unlock Gate Banner / Redemption Form */}
         {(!isEffectivelyUnlocked || showUnlockBox) && (
-          <form
-            onSubmit={handleRedeemCode}
-            className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-slate-800 shadow-2xs space-y-3"
-          >
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-start gap-3">
-                <div className="p-2 rounded-xl bg-[#00A884]/15 text-[#00A884] shrink-0 mt-0.5">
-                  <KeyRound className="w-4 h-4" />
+          <div className="space-y-3">
+            <form
+              onSubmit={handleRedeemCode}
+              className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-slate-800 shadow-2xs space-y-3"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-start gap-3">
+                  <div className="p-2 rounded-xl bg-[#00A884]/15 text-[#00A884] shrink-0 mt-0.5">
+                    <KeyRound className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                      {isEffectivelyUnlocked ? 'Redeem Another Access Code' : 'Unlock AI Translation Engine'}
+                    </h2>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Enter your single-use timed access code. Your unlocked Engine tier (Pro, Lite Pro, Lite Max, Spitze, Bunny, or Poop💩 (beta)) and live countdown stay bound strictly to this device.
+                    </p>
+                  </div>
                 </div>
-                <div>
-                  <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
-                    {isEffectivelyUnlocked ? 'Redeem Another Access Code' : 'Unlock AI Translation Engine'}
-                  </h2>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Enter your single-use timed access code. Your unlocked Engine tier (Pro, Lite Pro, Lite Max, Spitze, or Bunny) and live countdown stay bound strictly to this device.
-                  </p>
-                </div>
+                {isEffectivelyUnlocked && (
+                  <button
+                    type="button"
+                    onClick={() => setShowUnlockBox(false)}
+                    className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                )}
               </div>
-              {isEffectivelyUnlocked && (
+
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                <input
+                  type="text"
+                  value={codeInput}
+                  onChange={(e) => setCodeInput(e.target.value.toUpperCase())}
+                  placeholder="Enter code (e.g. ITR-XXXX-XXXX)"
+                  className="flex-1 px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#202C33] border border-slate-200 dark:border-slate-700 text-sm font-mono uppercase tracking-wider focus:outline-none focus:ring-2 focus:ring-[#00A884]"
+                />
                 <button
-                  type="button"
-                  onClick={() => setShowUnlockBox(false)}
-                  className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                  type="submit"
+                  disabled={redeeming || !codeInput.trim()}
+                  className="px-5 py-2.5 rounded-xl bg-[#00A884] hover:bg-[#008f70] disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 whitespace-nowrap min-h-[42px]"
                 >
-                  <X className="w-4 h-4" />
+                  {redeeming ? <Loader2 className="w-4 h-4 animate-spin" /> : <KeyRound className="w-4 h-4" />}
+                  {redeeming ? 'Verifying...' : 'Unlock Engine'}
                 </button>
+              </div>
+            </form>
+
+            {/* Daily Free Key via Miko · Poop💩 (beta) */}
+            <div className="p-4 rounded-2xl bg-amber-500/8 dark:bg-amber-500/10 border border-amber-500/25 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-1 min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white">
+                    Daily Free Key · Poop💩 (beta)
+                  </span>
+                  {dailyPoop && (
+                    <span className="px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-800 dark:text-amber-300 text-[11px] font-semibold whitespace-nowrap">
+                      {dailyPoop.isPremium ? 'Premium · 2 Hours Daily' : 'Basic · 1 Hour Daily'}
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-slate-600 dark:text-slate-300">
+                  {dailyPoopAuthRequired
+                    ? 'Sign in to ask Miko for 1 free Poop💩 (beta) key every day (1 hour Basic / 2 hours Premium).'
+                    : dailyPoop?.claimedToday && dailyPoop.isExpired
+                      ? "Today's daily Poop💩 (beta) key has already been used — ask Miko again tomorrow!"
+                      : dailyPoop?.claimedToday && dailyPoop.code
+                        ? 'Your 1 key for today is ready (also sent by Miko in chat). Strictly 1 key per user per day.'
+                        : `Ask Miko for today's free key (${dailyPoop?.isPremium ? '2 hours' : '1 hour'} · 1 key/user/day).`}
+                </p>
+              </div>
+
+              {!dailyPoopAuthRequired && (
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {dailyPoop?.claimedToday && dailyPoop.code ? (
+                    <>
+                      <code className="px-2.5 py-1.5 rounded-xl bg-white dark:bg-[#111B21] border border-amber-500/30 text-xs font-mono font-bold tracking-wider text-slate-900 dark:text-white">
+                        {dailyPoop.code}
+                      </code>
+                      {!dailyPoop.isExpired && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyDailyPoopCode(dailyPoop.code!)}
+                            className="p-2 rounded-xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
+                            title="Copy daily key"
+                            aria-label="Copy daily Poop key"
+                          >
+                            {copiedDailyPoop ? (
+                              <Check className="w-3.5 h-3.5 text-[#00A884]" />
+                            ) : (
+                              <Copy className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                          {!dailyPoop.redeemed && (
+                            <button
+                              type="button"
+                              disabled={redeeming}
+                              onClick={() => void redeemCodeValue(dailyPoop.code!)}
+                              className="px-3.5 py-2 rounded-xl bg-[#00A884] hover:bg-[#008f70] disabled:opacity-50 text-white text-xs font-semibold whitespace-nowrap"
+                            >
+                              Activate Now
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={claimingDailyPoop}
+                      onClick={() => void handleAskMikoDailyPoopKey()}
+                      className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap min-h-[38px]"
+                    >
+                      {claimingDailyPoop ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Sparkles className="w-3.5 h-3.5" />
+                      )}
+                      {claimingDailyPoop ? 'Asking Miko...' : "Ask Miko for Today's Key"}
+                    </button>
+                  )}
+                </div>
               )}
             </div>
-
-            <div className="flex flex-col sm:flex-row gap-2.5">
-              <input
-                type="text"
-                value={codeInput}
-                onChange={(e) => setCodeInput(e.target.value.toUpperCase())}
-                placeholder="Enter code (e.g. ITR-XXXX-XXXX)"
-                className="flex-1 px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#202C33] border border-slate-200 dark:border-slate-700 text-sm font-mono uppercase tracking-wider focus:outline-none focus:ring-2 focus:ring-[#00A884]"
-              />
-              <button
-                type="submit"
-                disabled={redeeming || !codeInput.trim()}
-                className="px-5 py-2.5 rounded-xl bg-[#00A884] hover:bg-[#008f70] disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 whitespace-nowrap min-h-[42px]"
-              >
-                {redeeming ? <Loader2 className="w-4 h-4 animate-spin" /> : <KeyRound className="w-4 h-4" />}
-                {redeeming ? 'Verifying...' : 'Unlock Engine'}
-              </button>
-            </div>
-          </form>
+          </div>
         )}
 
         {/* EPUB Upload Dropzone & Sample Novel */}
@@ -1441,7 +1631,9 @@ export function AITranslateStudio() {
                         </p>
                       ) : (
                         <p className="text-xs italic text-slate-400">
-                          Not yet translated — press Start / Resume to translate this paragraph.
+                          {activeJob?.status === 'completed'
+                            ? 'Original text preserved for this paragraph.'
+                            : 'Not yet translated — press Start / Resume to translate this paragraph.'}
                         </p>
                       )}
                     </div>

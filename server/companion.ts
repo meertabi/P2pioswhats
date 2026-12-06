@@ -13,6 +13,11 @@ import {
   persistPublicKeyToCloud,
   persistUserSettingsToCloud,
 } from './cloudSync.ts';
+import {
+  claimOrGetDailyPoopKey,
+  getDailyPoopKeyStatus,
+  type DailyPoopKeyStatus,
+} from './translate.ts';
 import { onlineUserIds, sendToUser } from './ws.ts';
 
 export const COMPANION_USER_ID = 'companion-miko-001';
@@ -730,6 +735,149 @@ function normalizeEmotion(val: unknown): CompanionEmotion {
   return 'love';
 }
 
+function isExplicitPoopKeyRequest(text: string): boolean {
+  const lower = text.toLowerCase();
+  const asksForKey = /\b(?:key|keys|code|codes|token|pass|unlock|redeem|chahiye|chaie|chahie|do|de|dedo|de\s+do|bhej|bhejo|mil|milegi|mily|give|get|need|want|send|claim|aaj)\b/i.test(
+    lower
+  );
+  if (/poop/i.test(lower) && (asksForKey || /beta|translate|free|daily|💩/i.test(lower))) {
+    return true;
+  }
+  if (
+    /\b(?:translat(?:e|ion)|epub)\b/i.test(lower) &&
+    /\b(?:key|code|daily|free|chahiye|chaie|do|dedo|de\s+do|give|get|claim)\b/i.test(lower)
+  ) {
+    return true;
+  }
+  if (/\b(?:daily\s+key|today'?s\s+key|aaj\s+ki\s+key|free\s+key)\b/i.test(lower)) {
+    return true;
+  }
+  return false;
+}
+
+function formatDurationLabel(minutes: number): string {
+  if (minutes >= 60 && minutes % 60 === 0) {
+    const hrs = minutes / 60;
+    return hrs === 1 ? '1 hour' : `${hrs} hours`;
+  }
+  return `${minutes} minutes`;
+}
+
+function formatDailyPoopKeyLine(status: DailyPoopKeyStatus, userTextHint = ''): string {
+  const durationLabel = formatDurationLabel(status.durationMinutes);
+  const tierTag = status.isPremium ? 'Premium' : 'Basic';
+  const romanUrdu = /\b(?:tum|tu|aap|ap|mujhe|mujh|kya|kia|kesi|kaisi|key|chahiye|chaie|aaj|kal|nahi|karo|kero|batao|bhej|dedo|yaar)\b/i.test(
+    userTextHint
+  );
+
+  if (status.alreadyClaimed && status.isExpired) {
+    return romanUrdu
+      ? `Aaj ki tumhari Poop💩 (beta) key (\`${status.code}\`, ${durationLabel} ${tierTag}) pehle hi use/expire ho chuki hai 🥺 Har user ko rozana sirf 1 free key milti hai — kal phir nayi key maang lena! ♡`
+      : `Today's Poop💩 (beta) key (\`${status.code}\`, ${durationLabel} ${tierTag}) has already expired 🥺 Each user gets strictly 1 free key per day — ask me again tomorrow for a fresh one! ♡`;
+  }
+
+  if (status.alreadyClaimed) {
+    return romanUrdu
+      ? `Yeh rahi aaj ki tumhari Poop💩 (beta) key (${durationLabel} · ${tierTag}): \`${status.code}\` 🥳 Rozana sirf 1 key milti hai — Translate tab me paste karke unlock kar lo! ♡`
+      : `Here is your Poop💩 (beta) key for today (${durationLabel} · ${tierTag}): \`${status.code}\` 🥳 Strictly 1 free key per day — paste it in the Translate tab to unlock! ♡`;
+  }
+
+  return romanUrdu
+    ? `Yeh lo jaan! Tumhari aaj ki Poop💩 (beta) translation key (${durationLabel} free · ${tierTag}): \`${status.code}\` ✨💩 Translate tab me jaakar unlock kar lo, kal phir 1 nayi key milegi ♡`
+    : `Here you go! Your daily Poop💩 (beta) translation key (${durationLabel} free · ${tierTag}): \`${status.code}\` ✨💩 Paste it in the Translate tab to unlock, and come back tomorrow for your next key ♡`;
+}
+
+async function emitCompanionTextMessage(params: {
+  conversationId: string;
+  userId: string;
+  replyText: string;
+  emotion: CompanionEmotion;
+  bubbleLine?: string;
+}): Promise<void> {
+  const compKeys = getCompanionKeyPair();
+  const userPubRow = db
+    .prepare('SELECT public_key_jwk FROM encryption_public_keys WHERE user_id = ?')
+    .get(params.userId) as { public_key_jwk: string } | undefined;
+  if (!userPubRow?.public_key_jwk) return;
+
+  const userPubJwk = JSON.parse(userPubRow.public_key_jwk) as crypto.JsonWebKey;
+  const encrypted = encryptForPeerNode(params.replyText, compKeys.privateKeyJwk, userPubJwk);
+  const replyMsgId = crypto.randomUUID();
+  const replyNow = new Date().toISOString();
+  const convRow = db
+    .prepare('SELECT COALESCE(disappearing_seconds, 0) AS disappearing_seconds FROM conversations WHERE id = ?')
+    .get(params.conversationId) as { disappearing_seconds: number } | undefined;
+  const disSecs = Number(convRow?.disappearing_seconds || 0);
+  const expiresAt = disSecs > 0 ? new Date(Date.now() + disSecs * 1000).toISOString() : null;
+
+  db.prepare(
+    `INSERT INTO messages (
+      id, conversation_id, sender_id, ciphertext, iv, sender_public_key,
+      message_type, delivered_at, expires_at, recovery_ciphertext, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, 'text', ?, ?, ?, ?)`
+  ).run(
+    replyMsgId,
+    params.conversationId,
+    COMPANION_USER_ID,
+    encrypted.ciphertext,
+    encrypted.iv,
+    JSON.stringify(compKeys.publicKeyJwk),
+    replyNow,
+    expiresAt,
+    encryptServerEnvelope(params.replyText),
+    replyNow
+  );
+
+  db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(replyNow, params.conversationId);
+  await persistMessageToCloud(replyMsgId).catch(() => {});
+
+  const payload = {
+    id: replyMsgId,
+    conversationId: params.conversationId,
+    senderId: COMPANION_USER_ID,
+    ciphertext: encrypted.ciphertext,
+    iv: encrypted.iv,
+    senderPublicKey: compKeys.publicKeyJwk,
+    encryptionVersion: 'ECDH-P256-AES-256-GCM-v1',
+    messageType: 'text' as const,
+    replyToId: null,
+    editedAt: null,
+    deletedForEveryone: false,
+    deliveredAt: replyNow,
+    readAt: null,
+    expiresAt,
+    createdAt: replyNow,
+    recoveredPlaintext: params.replyText,
+    reactions: [],
+    attachment: null,
+  };
+
+  sendToUser(params.userId, 'message:new', payload);
+  sendToUser(params.userId, 'buddy:emotion', {
+    conversationId: params.conversationId,
+    messageId: replyMsgId,
+    emotion: params.emotion,
+    bubble: params.bubbleLine || undefined,
+  });
+}
+
+export async function deliverDailyPoopKeyMessageToUser(
+  userId: string,
+  status: DailyPoopKeyStatus
+): Promise<void> {
+  const convId = await ensureCompanionConversationForUser(userId);
+  if (!convId) return;
+
+  const text = formatDailyPoopKeyLine(status);
+  await emitCompanionTextMessage({
+    conversationId: convId,
+    userId,
+    replyText: text,
+    emotion: status.isExpired ? 'sad' : 'excited',
+    bubbleLine: status.isExpired ? 'Come back tomorrow 🥺' : 'Poop💩 key ready! ✨',
+  });
+}
+
 export async function handleCompanionChatReply(params: {
   conversationId: string;
   userId: string;
@@ -838,6 +986,12 @@ export async function handleCompanionChatReply(params: {
       historyMessages.push({ role: 'user', content: userText });
     }
 
+    const explicitKeyRequest = isExplicitPoopKeyRequest(userText);
+    const currentPoopStatus = getDailyPoopKeyStatus(userId);
+    const quotaSummaryLine = currentPoopStatus.claimedToday
+      ? `ALREADY CLAIMED TODAY (${currentPoopStatus.claimDay}). Key: ${currentPoopStatus.code}, duration: ${formatDurationLabel(currentPoopStatus.durationMinutes)} (${currentPoopStatus.isPremium ? 'Premium' : 'Basic'}), status: ${currentPoopStatus.isExpired ? 'expired today' : currentPoopStatus.redeemed ? 'active/redeemed' : 'unused'}.`
+      : `NOT YET CLAIMED TODAY (${currentPoopStatus.claimDay}). Account tier: ${currentPoopStatus.isPremium ? 'Premium -> 2 hours free' : 'Basic -> 1 hour free'}.`;
+
     const hour = new Date().getHours();
     const timeOfDay =
       hour >= 5 && hour < 12 ? 'morning' : hour >= 12 && hour < 17 ? 'afternoon' : hour >= 17 && hour < 22 ? 'evening' : 'late night';
@@ -845,82 +999,115 @@ export async function handleCompanionChatReply(params: {
     const systemPrompt = [
       buildPersonaSystemInstruction(userName, timeOfDay),
       '',
+      'DAILY "Poop💩 (beta)" TRANSLATION KEY DUTY:',
+      '- You personally give each user their daily free "Poop💩 (beta)" EPUB translation access key (Basic users get 1 hour daily; Premium users get 2 hours daily; strictly 1 key per user per day).',
+      `- Today's key status for ${userName}: ${quotaSummaryLine}`,
+      '- If they ask for today\'s translation / Poop💩 (beta) key and have not claimed yet today, set "issueDailyPoopKey": true in your JSON and tell them warmly you are handing over their daily Poop💩 (beta) key (do NOT invent a fake key string; the system injects the real key).',
+      '- If they already claimed today, share ONLY their already-issued status honestly and remind them 1 free key is issued per day.',
+      '- CRITICAL MASKING RULE: Call the engine ONLY "Poop💩 (beta)". NEVER mention Kira, stealth-tinsel-alpha, Groq, API, or internal model names.',
+      '',
       'Respond ONLY with a valid JSON object matching this exact schema:',
       '{',
       '  "reply": "Miko\'s heartfelt, expressive chat reply in the user\'s language, using emojis for emotions (e.g. 🤭 🥺 😤 😘 🥰) and NEVER (blushing) or *blushes* text.",',
       '  "emotion": "one of: love, happy, flirt, blush, sad, cry, angry, pout, curious, excited, sleepy",',
-      '  "bubbleLine": "Short cute 2-6 word reaction with emoji for the floating 3D mate speech bubble."',
+      '  "bubbleLine": "Short cute 2-6 word reaction with emoji for the floating 3D mate speech bubble.",',
+      '  "issueDailyPoopKey": false',
       '}',
     ].join('\n');
 
     const messages: GroqMessage[] = [{ role: 'system', content: systemPrompt }, ...historyMessages];
 
-    const modelsToTry = await getCandidateModels('chat');
-
-    let parsedReply: { reply: string; emotion: CompanionEmotion; bubbleLine: string } | null = null;
+    let parsedReply: {
+      reply: string;
+      emotion: CompanionEmotion;
+      bubbleLine: string;
+      issueDailyPoopKey?: boolean;
+    } | null = null;
     let lastError: CompanionApiError | null = null;
     let sawCannedRefusal = false;
 
-    for (const modelName of modelsToTry) {
-      try {
-        const responseText = await callGroqChatCompletion({
-          model: modelName,
-          messages,
-          temperature: 0.72,
-          maxCompletionTokens: 1200,
-          useJsonMode: true,
-          reasoningEffort: 'medium',
-        });
-        if (!responseText.trim()) {
-          console.warn(`[companion] ${modelName} returned empty chat response, trying next model.`);
+    try {
+      getGroqApiKey();
+      const modelsToTry = await getCandidateModels('chat');
+
+      for (const modelName of modelsToTry) {
+        try {
+          const responseText = await callGroqChatCompletion({
+            model: modelName,
+            messages,
+            temperature: 0.72,
+            maxCompletionTokens: 1200,
+            useJsonMode: true,
+            reasoningEffort: 'medium',
+          });
+          if (!responseText.trim()) {
+            console.warn(`[companion] ${modelName} returned empty chat response, trying next model.`);
+            continue;
+          }
+          if (isCannedSafetyRefusal(responseText)) {
+            sawCannedRefusal = true;
+            console.warn(`[companion] ${modelName} emitted generic refusal text, trying next model.`);
+            continue;
+          }
+          const parsed = parseJsonObject<{
+            reply?: string;
+            emotion?: string;
+            bubbleLine?: string;
+            issueDailyPoopKey?: boolean;
+          }>(responseText);
+          const candidateReply = sanitizeMikoReactionText(parsed.reply || '');
+          if (!candidateReply) {
+            console.warn(`[companion] ${modelName} returned empty reply field, trying next model.`);
+            continue;
+          }
+          if (isCannedSafetyRefusal(candidateReply)) {
+            sawCannedRefusal = true;
+            console.warn(`[companion] ${modelName} emitted generic refusal reply, trying next model.`);
+            continue;
+          }
+          parsedReply = {
+            reply: candidateReply,
+            emotion: normalizeEmotion(parsed.emotion),
+            bubbleLine: sanitizeMikoReactionText(parsed.bubbleLine || '').slice(0, 72),
+            issueDailyPoopKey: Boolean(parsed.issueDailyPoopKey),
+          };
+          break;
+        } catch (err) {
+          const classified = err instanceof CompanionApiError ? err : classifyGroqError(err);
+          lastError = classified;
+          if (classified.status === 429) {
+            markModelBlocked(modelName, classified.retryAfterSeconds);
+            console.warn(`[companion] ${modelName} rate-limited (${classified.retryAfterSeconds ?? 30}s), trying next available model.`);
+            continue;
+          }
+          if (classified.modelUnavailable) {
+            markModelBlocked(modelName, 600);
+            discoveredChatModelsCache = null;
+            console.warn(`[companion] ${modelName} unavailable on this Groq project, trying next available model.`);
+            continue;
+          }
+          if (classified.status === 403) {
+            throw classified;
+          }
+          console.warn(`[companion] ${modelName} failed (${classified.message}), trying next model.`);
           continue;
         }
-        if (isCannedSafetyRefusal(responseText)) {
-          sawCannedRefusal = true;
-          console.warn(`[companion] ${modelName} emitted generic refusal text, trying next model.`);
-          continue;
-        }
-        const parsed = parseJsonObject<{
-          reply?: string;
-          emotion?: string;
-          bubbleLine?: string;
-        }>(responseText);
-        const candidateReply = sanitizeMikoReactionText(parsed.reply || '');
-        if (!candidateReply) {
-          console.warn(`[companion] ${modelName} returned empty reply field, trying next model.`);
-          continue;
-        }
-        if (isCannedSafetyRefusal(candidateReply)) {
-          sawCannedRefusal = true;
-          console.warn(`[companion] ${modelName} emitted generic refusal reply, trying next model.`);
-          continue;
-        }
-        parsedReply = {
-          reply: candidateReply,
-          emotion: normalizeEmotion(parsed.emotion),
-          bubbleLine: sanitizeMikoReactionText(parsed.bubbleLine || '').slice(0, 72),
-        };
-        break;
-      } catch (err) {
-        const classified = err instanceof CompanionApiError ? err : classifyGroqError(err);
-        lastError = classified;
-        if (classified.status === 429) {
-          markModelBlocked(modelName, classified.retryAfterSeconds);
-          console.warn(`[companion] ${modelName} rate-limited (${classified.retryAfterSeconds ?? 30}s), trying next available model.`);
-          continue;
-        }
-        if (classified.modelUnavailable) {
-          markModelBlocked(modelName, 600);
-          discoveredChatModelsCache = null;
-          console.warn(`[companion] ${modelName} unavailable on this Groq project, trying next available model.`);
-          continue;
-        }
-        if (classified.status === 403) {
-          throw classified;
-        }
-        console.warn(`[companion] ${modelName} failed (${classified.message}), trying next model.`);
-        continue;
       }
+    } catch (groqOuterErr) {
+      if (!explicitKeyRequest) {
+        throw groqOuterErr;
+      }
+      lastError = groqOuterErr instanceof CompanionApiError ? groqOuterErr : classifyGroqError(groqOuterErr);
+    }
+
+    if (!parsedReply && explicitKeyRequest) {
+      const issued = claimOrGetDailyPoopKey(userId);
+      parsedReply = {
+        reply: formatDailyPoopKeyLine(issued, userText),
+        emotion: issued.isExpired ? 'sad' : 'excited',
+        bubbleLine: issued.isExpired ? 'Tomorrow new key 🥺' : 'Poop💩 key ready! ✨',
+        issueDailyPoopKey: false,
+      };
     }
 
     if (!parsedReply && sawCannedRefusal) {
@@ -931,60 +1118,29 @@ export async function handleCompanionChatReply(params: {
       throw lastError ?? new CompanionApiError('Unable to reach Miko right now. Please try again in a moment.', 503);
     }
 
-    const replyText = parsedReply.reply;
-    const emotion = parsedReply.emotion;
-    const bubbleLine = parsedReply.bubbleLine;
+    let replyText = parsedReply.reply;
+    let emotion = parsedReply.emotion;
+    let bubbleLine = parsedReply.bubbleLine;
 
-    const encrypted = encryptForPeerNode(replyText, compKeys.privateKeyJwk, userPubJwk);
-    const replyMsgId = crypto.randomUUID();
-    const replyNow = new Date().toISOString();
-    const convRow = db
-      .prepare('SELECT COALESCE(disappearing_seconds, 0) AS disappearing_seconds FROM conversations WHERE id = ?')
-      .get(conversationId) as { disappearing_seconds: number } | undefined;
-    const disSecs = Number(convRow?.disappearing_seconds || 0);
-    const expiresAt = disSecs > 0 ? new Date(Date.now() + disSecs * 1000).toISOString() : null;
+    if ((explicitKeyRequest || parsedReply.issueDailyPoopKey) && (!replyText.includes('POOP-'))) {
+      const issued = claimOrGetDailyPoopKey(userId);
+      // Strip any hallucinated sample codes from LLM reply and append real server-issued code
+      const cleanedLlm = replyText
+        .replace(/\b(?:POOP|ITR)-[A-Z0-9]{4}-[A-Z0-9]{4}\b/gi, '')
+        .replace(/\s{2,}/g, ' ')
+        .trim();
+      const keyBlock = formatDailyPoopKeyLine(issued, userText);
+      replyText = cleanedLlm ? `${cleanedLlm}\n\n${keyBlock}` : keyBlock;
+      emotion = issued.isExpired ? 'sad' : 'excited';
+      if (!bubbleLine) {
+        bubbleLine = issued.isExpired ? 'Come back tomorrow 🥺' : 'Poop💩 key ready! ✨';
+      }
+    }
 
-    db.prepare(
-      `INSERT INTO messages (
-        id, conversation_id, sender_id, ciphertext, iv, sender_public_key,
-        message_type, delivered_at, expires_at, recovery_ciphertext, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 'text', ?, ?, ?, ?)`
-    ).run(
-      replyMsgId,
-      conversationId,
-      COMPANION_USER_ID,
-      encrypted.ciphertext,
-      encrypted.iv,
-      JSON.stringify(compKeys.publicKeyJwk),
-      replyNow,
-      expiresAt,
-      encryptServerEnvelope(replyText),
-      replyNow
-    );
-
-    db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(replyNow, conversationId);
-    await persistMessageToCloud(replyMsgId).catch(() => {});
-
-    const payload = {
-      id: replyMsgId,
-      conversationId,
-      senderId: COMPANION_USER_ID,
-      ciphertext: encrypted.ciphertext,
-      iv: encrypted.iv,
-      senderPublicKey: compKeys.publicKeyJwk,
-      encryptionVersion: 'ECDH-P256-AES-256-GCM-v1',
-      messageType: 'text' as const,
-      replyToId: null,
-      editedAt: null,
-      deletedForEveryone: false,
-      deliveredAt: replyNow,
-      readAt: null,
-      expiresAt,
-      createdAt: replyNow,
-      recoveredPlaintext: replyText,
-      reactions: [],
-      attachment: null,
-    };
+    // Never allow internal model/provider strings to leak from Miko
+    replyText = replyText
+      .replace(/stealth-tinsel-alpha/gi, 'Poop💩 (beta)')
+      .replace(/\bKira\b/gi, 'Poop💩 (beta)');
 
     if (typingPulse) {
       clearInterval(typingPulse);
@@ -995,12 +1151,13 @@ export async function handleCompanionChatReply(params: {
       userId: COMPANION_USER_ID,
       isTyping: false,
     });
-    sendToUser(userId, 'message:new', payload);
-    sendToUser(userId, 'buddy:emotion', {
+
+    await emitCompanionTextMessage({
       conversationId,
-      messageId: replyMsgId,
+      userId,
+      replyText,
       emotion,
-      bubble: bubbleLine || undefined,
+      bubbleLine,
     });
   } catch (err) {
     if (typingPulse) {

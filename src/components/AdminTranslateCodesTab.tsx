@@ -16,7 +16,7 @@ import { useToast } from '../context/ToastContext.tsx';
 export interface AdminTranslateCodeItem {
   id: string;
   code: string;
-  tier: 'pro' | 'lite_pro' | 'lite_max' | 'spitze' | 'bunny';
+  tier: 'pro' | 'lite_pro' | 'lite_max' | 'spitze' | 'bunny' | 'poop';
   tierLabel: string;
   adminTierLabel?: string;
   durationMinutes: number;
@@ -36,11 +36,12 @@ interface EngineStatus {
   deeplConfigured: boolean;
   groqTranslateConfigured?: boolean;
   a2agentConfigured?: boolean;
+  kiraConfigured?: boolean;
   b2Configured?: boolean;
 }
 
 const ADMIN_TIER_OPTIONS: {
-  id: 'pro' | 'lite_pro' | 'lite_max' | 'spitze' | 'bunny';
+  id: 'pro' | 'lite_pro' | 'lite_max' | 'spitze' | 'bunny' | 'poop';
   publicName: string;
   aiNote: string;
 }[] = [
@@ -49,10 +50,12 @@ const ADMIN_TIER_OPTIONS: {
   { id: 'lite_max', publicName: 'Lite Max', aiNote: '(DeepL API)' },
   { id: 'spitze', publicName: 'Spitze', aiNote: '(Groq 2nd Key)' },
   { id: 'bunny', publicName: 'Bunny', aiNote: '(A2Agent DeepSeek)' },
+  { id: 'poop', publicName: 'Poop💩 (beta)', aiNote: '(Kira stealth-tinsel-alpha)' },
 ];
 
 function getAdminTierLabel(item: Pick<AdminTranslateCodeItem, 'tier' | 'tierLabel' | 'adminTierLabel'>): string {
   if (item.adminTierLabel) return item.adminTierLabel;
+  if (item.tier === 'poop') return 'Poop💩 (beta) (Kira stealth-tinsel-alpha)';
   if (item.tier === 'bunny') return 'Bunny (A2Agent DeepSeek)';
   if (item.tier === 'spitze') return 'Spitze (Groq 2nd Key)';
   if (item.tier === 'lite_max') return 'Lite Max (DeepL API)';
@@ -79,7 +82,7 @@ export function AdminTranslateCodesTab() {
   const [creating, setCreating] = useState(false);
 
   // Generation form
-  const [tier, setTier] = useState<'pro' | 'lite_pro' | 'lite_max' | 'spitze' | 'bunny'>('pro');
+  const [tier, setTier] = useState<'pro' | 'lite_pro' | 'lite_max' | 'spitze' | 'bunny' | 'poop'>('pro');
   const [durationMinutes, setDurationMinutes] = useState<number>(10);
   const [count, setCount] = useState<number>(1);
   const [label, setLabel] = useState('');
@@ -258,6 +261,15 @@ export function AdminTranslateCodesTab() {
                 </span>
                 <span
                   className={`px-2 py-1 rounded-lg border ${
+                    engineStatus.kiraConfigured
+                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                      : 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                  }`}
+                >
+                  Kira: {engineStatus.kiraConfigured ? 'Ready' : 'Key/URL Missing'}
+                </span>
+                <span
+                  className={`px-2 py-1 rounded-lg border ${
                     engineStatus.b2Configured
                       ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
                       : 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300'
@@ -283,13 +295,13 @@ export function AdminTranslateCodesTab() {
           <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300">
             Engine Tier (User Label + Admin AI Reference)
           </label>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2 p-1.5 rounded-xl bg-slate-100 dark:bg-[#202C33]">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 p-1.5 rounded-xl bg-slate-100 dark:bg-[#202C33]">
             {ADMIN_TIER_OPTIONS.map((opt) => (
               <button
                 key={opt.id}
                 type="button"
                 onClick={() => setTier(opt.id)}
-                className={`py-2 px-3 rounded-lg text-xs font-semibold transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap ${
+                className={`py-2 px-3 rounded-lg text-xs font-semibold transition-colors flex flex-wrap items-center justify-center gap-1.5 text-center ${
                   tier === opt.id
                     ? 'bg-[#00A884] text-white shadow-2xs'
                     : 'text-slate-700 dark:text-slate-300 hover:bg-white/60 dark:hover:bg-[#111B21]/60'
@@ -467,13 +479,15 @@ export function AdminTranslateCodesTab() {
                         className={`px-2 py-0.5 rounded-md text-[11px] font-semibold whitespace-nowrap ${
                           item.tier === 'pro'
                             ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                            : item.tier === 'bunny'
-                              ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
-                              : item.tier === 'spitze'
-                                ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
-                                : item.tier === 'lite_max'
-                                  ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
-                                  : 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                            : item.tier === 'poop'
+                              ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                              : item.tier === 'bunny'
+                                ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                                : item.tier === 'spitze'
+                                  ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
+                                  : item.tier === 'lite_max'
+                                    ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
+                                    : 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
                         }`}
                       >
                         {getAdminTierLabel(item)}

@@ -488,13 +488,14 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS translate_access_codes (
     id TEXT PRIMARY KEY,
     code TEXT NOT NULL UNIQUE,
-    tier TEXT NOT NULL CHECK (tier IN ('pro', 'lite_pro', 'lite_max', 'spitze', 'bunny')),
+    tier TEXT NOT NULL CHECK (tier IN ('pro', 'lite_pro', 'lite_max', 'spitze', 'bunny', 'poop')),
     duration_minutes INTEGER NOT NULL DEFAULT 10,
     label TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'live' CHECK (status IN ('draft', 'live', 'revoked')),
     redeemed_by_device_hash TEXT,
     redeemed_at TEXT,
     expires_at TEXT,
+    assigned_user_id TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
@@ -513,7 +514,7 @@ db.exec(`
     source_language TEXT NOT NULL DEFAULT 'auto',
     target_language TEXT NOT NULL DEFAULT 'German',
     mode TEXT CHECK (mode IN ('bilingual', 'only')),
-    engine_tier TEXT CHECK (engine_tier IN ('pro', 'lite_pro', 'lite_max', 'spitze', 'bunny')),
+    engine_tier TEXT CHECK (engine_tier IN ('pro', 'lite_pro', 'lite_max', 'spitze', 'bunny', 'poop')),
     status TEXT NOT NULL DEFAULT 'parsed' CHECK (status IN ('parsed', 'running', 'paused', 'completed', 'failed', 'cancelled')),
     phase TEXT NOT NULL DEFAULT 'ready',
     total_chapters INTEGER NOT NULL DEFAULT 0,
@@ -538,32 +539,53 @@ db.exec(`
     updated_at TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_translate_jobs_owner ON translate_jobs(owner_device_hash, updated_at DESC);
+
+  -- Strictly 1 free daily "Poop💩 (beta)" key per user per UTC day (1h Basic, 2h Premium)
+  CREATE TABLE IF NOT EXISTS translate_poop_daily_claims (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+    claim_day TEXT NOT NULL,
+    code_id TEXT NOT NULL,
+    code TEXT NOT NULL,
+    duration_minutes INTEGER NOT NULL,
+    is_premium_at_claim INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    UNIQUE(user_id, claim_day)
+  );
+  CREATE INDEX IF NOT EXISTS idx_poop_daily_user_day ON translate_poop_daily_claims(user_id, claim_day);
 `);
 
-// Safely migrate existing SQLite translate tables when adding new engine tiers (e.g. 'spitze', 'bunny')
+// Safely migrate existing SQLite translate tables when adding new engine tiers (e.g. 'spitze', 'bunny', 'poop')
 {
+  ensureColumn('translate_access_codes', 'assigned_user_id', 'TEXT');
+
   const codeTbl = db
     .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'translate_access_codes'")
     .get() as { sql?: string } | undefined;
-  if (codeTbl?.sql && (!codeTbl.sql.includes("'spitze'") || !codeTbl.sql.includes("'bunny'"))) {
+  if (codeTbl?.sql && (!codeTbl.sql.includes("'spitze'") || !codeTbl.sql.includes("'bunny'") || !codeTbl.sql.includes("'poop'"))) {
     db.exec(`
       PRAGMA foreign_keys = OFF;
       BEGIN;
       CREATE TABLE translate_access_codes_new (
         id TEXT PRIMARY KEY,
         code TEXT NOT NULL UNIQUE,
-        tier TEXT NOT NULL CHECK (tier IN ('pro', 'lite_pro', 'lite_max', 'spitze', 'bunny')),
+        tier TEXT NOT NULL CHECK (tier IN ('pro', 'lite_pro', 'lite_max', 'spitze', 'bunny', 'poop')),
         duration_minutes INTEGER NOT NULL DEFAULT 10,
         label TEXT NOT NULL DEFAULT '',
         status TEXT NOT NULL DEFAULT 'live' CHECK (status IN ('draft', 'live', 'revoked')),
         redeemed_by_device_hash TEXT,
         redeemed_at TEXT,
         expires_at TEXT,
+        assigned_user_id TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
-      INSERT INTO translate_access_codes_new
-      SELECT id, code, tier, duration_minutes, label, status, redeemed_by_device_hash, redeemed_at, expires_at, created_at, updated_at
+      INSERT INTO translate_access_codes_new (
+        id, code, tier, duration_minutes, label, status, redeemed_by_device_hash,
+        redeemed_at, expires_at, assigned_user_id, created_at, updated_at
+      )
+      SELECT id, code, tier, duration_minutes, label, status, redeemed_by_device_hash,
+             redeemed_at, expires_at, assigned_user_id, created_at, updated_at
       FROM translate_access_codes;
       DROP TABLE translate_access_codes;
       ALTER TABLE translate_access_codes_new RENAME TO translate_access_codes;
@@ -589,7 +611,13 @@ db.exec(`
   const jobsTbl = db
     .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'translate_jobs'")
     .get() as { sql?: string } | undefined;
-  if (jobsTbl?.sql && (!jobsTbl.sql.includes("'spitze'") || !jobsTbl.sql.includes("'bunny'") || jobsTbl.sql.includes("DEFAULT 'Urdu'"))) {
+  if (
+    jobsTbl?.sql &&
+    (!jobsTbl.sql.includes("'spitze'") ||
+      !jobsTbl.sql.includes("'bunny'") ||
+      !jobsTbl.sql.includes("'poop'") ||
+      jobsTbl.sql.includes("DEFAULT 'Urdu'"))
+  ) {
     db.exec(`
       PRAGMA foreign_keys = OFF;
       BEGIN;
@@ -605,7 +633,7 @@ db.exec(`
         source_language TEXT NOT NULL DEFAULT 'auto',
         target_language TEXT NOT NULL DEFAULT 'German',
         mode TEXT CHECK (mode IN ('bilingual', 'only')),
-        engine_tier TEXT CHECK (engine_tier IN ('pro', 'lite_pro', 'lite_max', 'spitze', 'bunny')),
+        engine_tier TEXT CHECK (engine_tier IN ('pro', 'lite_pro', 'lite_max', 'spitze', 'bunny', 'poop')),
         status TEXT NOT NULL DEFAULT 'parsed' CHECK (status IN ('parsed', 'running', 'paused', 'completed', 'failed', 'cancelled')),
         phase TEXT NOT NULL DEFAULT 'ready',
         total_chapters INTEGER NOT NULL DEFAULT 0,
