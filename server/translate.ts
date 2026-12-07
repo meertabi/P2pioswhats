@@ -423,7 +423,7 @@ function writeCheckpointAtomic(jobId: string, checkpoint: CheckpointFile): void 
   const dir = getJobDir(jobId);
   fs.mkdirSync(dir, { recursive: true });
   const cpPath = path.resolve(dir, 'checkpoint.json');
-  const tmpPath = `${cpPath}.tmp`;
+  const tmpPath = `${cpPath}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   fs.writeFileSync(tmpPath, JSON.stringify(checkpoint), 'utf8');
   fs.renameSync(tmpPath, cpPath);
 }
@@ -1066,19 +1066,26 @@ function getKiraConcurrency(): number {
   return Math.min(8, Math.max(1, raw));
 }
 
+class KiraFatalConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'KiraFatalConfigError';
+  }
+}
+
 function resolveKiraEndpointUrl(): string {
   const raw = (process.env.KIRA_API_URL || process.env.KIRA_BASE_URL || '').trim();
   if (!raw) {
-    throw new Error('Poop💩 (beta) translation engine endpoint is not configured on the server.');
+    throw new KiraFatalConfigError('Poop💩 (beta) translation engine endpoint is not configured on the server.');
   }
   let parsed: URL;
   try {
     parsed = new URL(raw);
   } catch {
-    throw new Error('Poop💩 (beta) translation engine URL is invalid.');
+    throw new KiraFatalConfigError('Poop💩 (beta) translation engine URL is invalid.');
   }
   if (parsed.protocol !== 'https:' && parsed.hostname !== 'localhost' && parsed.hostname !== '127.0.0.1') {
-    throw new Error('Poop💩 (beta) translation engine URL must use HTTPS.');
+    throw new KiraFatalConfigError('Poop💩 (beta) translation engine URL must use HTTPS.');
   }
   const cleanPath = parsed.pathname.replace(/\/+$/, '');
   if (cleanPath.endsWith('/chat/completions') || cleanPath.endsWith('/completions')) {
@@ -1095,17 +1102,10 @@ function resolveKiraEndpointUrl(): string {
 function getKiraCredentials(): { apiKey: string; endpointUrl: string } {
   const apiKey = process.env.KIRA_API_KEY?.trim();
   if (!apiKey) {
-    throw new Error('Poop💩 (beta) translation engine API credentials are not configured on the server.');
+    throw new KiraFatalConfigError('Poop💩 (beta) translation engine API credentials are not configured on the server.');
   }
   const endpointUrl = resolveKiraEndpointUrl();
   return { apiKey, endpointUrl };
-}
-
-class KiraFatalConfigError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'KiraFatalConfigError';
-  }
 }
 
 function stripMarkdownJsonFences(raw: string): string {
@@ -1288,35 +1288,62 @@ function validateAndParseKiraBatch(
     if (!tr) {
       return { ok: false, reason: `Missing translation for id ${item.id}` };
     }
-    if (KIRA_PREAMBLE_RE.test(tr) && !KIRA_PREAMBLE_RE.test(item.sourceText.trim())) {
+
+    const plainSrc = item.sourceText.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    const plainTr = tr.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+
+    if (!plainTr) {
+      return { ok: false, reason: `Empty translated text for id ${item.id}` };
+    }
+    if (KIRA_PREAMBLE_RE.test(plainTr) && !KIRA_PREAMBLE_RE.test(plainSrc)) {
       return { ok: false, reason: `Preamble text detected in id ${item.id}` };
     }
 
-    const srcTrim = item.sourceText.trim();
-    const letterMatches = srcTrim.match(/\p{L}/gu);
-    if (letterMatches && letterMatches.length >= 3 && tr.toLowerCase() === srcTrim.toLowerCase()) {
+    const letterMatches = plainSrc.match(/\p{L}/gu);
+    if (letterMatches && letterMatches.length >= 10 && plainTr.toLowerCase() === plainSrc.toLowerCase()) {
       return { ok: false, reason: `Translation identical to source for id ${item.id}` };
     }
 
-    const srcLen = srcTrim.length;
-    const trLen = tr.length;
+    const srcLen = plainSrc.length;
+    const trLen = plainTr.length;
+    const isCjkSource = /[\u3040-\u30FF\u4E00-\u9FFF]/.test(plainSrc);
+    const isCjkTarget = targetLanguage === 'Japanese' || targetLanguage === 'Chinese';
+
     if (srcLen >= 6) {
-      if (trLen < srcLen * 0.4 || trLen > srcLen * 3.0) {
+      let minAllowed: number;
+      let maxAllowed: number;
+      if (isCjkSource && !isCjkTarget) {
+        // CJK -> alphabetic/Urdu/Hindi naturally expands 2x–6x in characters
+        minAllowed = srcLen * 0.4;
+        maxAllowed = Math.max(srcLen * 6.5, 90);
+      } else if (!isCjkSource && isCjkTarget) {
+        // Alphabetic -> CJK naturally compacts in characters
+        minAllowed = Math.max(1, srcLen * 0.12);
+        maxAllowed = Math.max(srcLen * 2.5, 48);
+      } else if (srcLen < 25) {
+        minAllowed = Math.max(1, srcLen * 0.25);
+        maxAllowed = Math.max(srcLen * 4.5, 90);
+      } else {
+        minAllowed = srcLen * 0.35;
+        maxAllowed = srcLen * 3.5;
+      }
+
+      if (trLen < minAllowed || trLen > maxAllowed) {
         return {
           ok: false,
           reason: `Length ratio out of range (${trLen}/${srcLen}) for id ${item.id}`,
         };
       }
-    } else if (trLen < 1 || trLen > 24) {
-      return { ok: false, reason: `Short paragraph length out of range for id ${item.id}` };
+    } else if (trLen < 1 || trLen > 64) {
+      return { ok: false, reason: `Short paragraph length out of range (${trLen}/${srcLen}) for id ${item.id}` };
     }
 
     if (scriptRe) {
-      const trLetters = tr.match(/\p{L}/gu);
-      if (trLetters && trLetters.length >= 4) {
-        const targetScriptLetters = tr.match(scriptRe);
+      const trLetters = plainTr.match(/\p{L}/gu);
+      if (trLetters && trLetters.length >= 6) {
+        const targetScriptLetters = plainTr.match(scriptRe);
         const ratio = (targetScriptLetters?.length || 0) / trLetters.length;
-        if (ratio < 0.5) {
+        if (ratio < 0.45) {
           return {
             ok: false,
             reason: `Target script ratio too low (${ratio.toFixed(2)}) for id ${item.id}`,
@@ -1431,6 +1458,7 @@ async function callKiraStreamingOnce(params: {
     let accumulatedContent = '';
     let sawDone = false;
 
+    let streamErrorMsg: string | null = null;
     const processLine = (rawLine: string) => {
       const line = rawLine.replace(/\r$/, '');
       if (!line.startsWith('data:')) return;
@@ -1442,11 +1470,21 @@ async function callKiraStreamingOnce(params: {
       }
       try {
         const chunk = JSON.parse(dataStr) as {
+          error?: { message?: unknown } | string;
           choices?: Array<{
             delta?: { content?: unknown };
             message?: { content?: unknown };
           }>;
         };
+        if (chunk?.error) {
+          const msg =
+            typeof chunk.error === 'string'
+              ? chunk.error
+              : typeof chunk.error.message === 'string'
+                ? chunk.error.message
+                : 'Poop💩 (beta) stream error';
+          streamErrorMsg = msg;
+        }
         const deltaContent = chunk?.choices?.[0]?.delta?.content;
         if (typeof deltaContent === 'string' && deltaContent.length > 0) {
           accumulatedContent += deltaContent;
@@ -1490,7 +1528,7 @@ async function callKiraStreamingOnce(params: {
     }
 
     if (!accumulatedContent.trim()) {
-      throw new Error('Empty streamed content from Poop💩 (beta) translation engine.');
+      throw new Error(streamErrorMsg || 'Empty streamed content from Poop💩 (beta) translation engine.');
     }
     return accumulatedContent;
   } catch (err) {
@@ -2190,7 +2228,7 @@ async function runKiraBookTranslation(params: {
       const seg = ch.segments[segIdx];
       if (seg.translatedHtml === null) {
         const cleanPlain = (seg.plainText || stripRubyFurigana(seg.sourceHtml).replace(/<[^>]+>/g, '')).trim();
-        if (!cleanPlain) {
+        if (!cleanPlain || !/\p{L}/u.test(cleanPlain)) {
           seg.translatedHtml = seg.sourceHtml;
         } else {
           pending.push({ chIdx, segIdx });
@@ -2219,6 +2257,11 @@ async function runKiraBookTranslation(params: {
   const configuredConcurrency = getKiraConcurrency();
   const workerCount = Math.min(configuredConcurrency, Math.max(1, pending.length));
   const sliceSize = Math.ceil(pending.length / workerCount);
+
+  let translatedInRun = 0;
+  let failedInRun = 0;
+  const failedThisRun: SegPointer[] = [];
+  let lastErrorReason = '';
 
   let lastBroadcastAt = 0;
   const persistCheckpointProgress = (forceBroadcast = false) => {
@@ -2320,8 +2363,13 @@ async function runKiraBookTranslation(params: {
           });
 
           const trText = singleTranslations.get(item.id) || '';
-          item.seg.translatedHtml = sanitizeTranslatedInlineHtml(trText);
+          const sanitized = sanitizeTranslatedInlineHtml(trText);
+          if (!sanitized) {
+            throw new Error(`Empty sanitized output for id ${item.id}`);
+          }
+          item.seg.translatedHtml = sanitized;
           (item.seg as EpubSegment).failed = false;
+          translatedInRun += 1;
           continuity.push({ source: item.sourceText, translated: trText });
           if (continuity.length > 3) continuity.shift();
         } catch (singleErr) {
@@ -2332,13 +2380,19 @@ async function runKiraBookTranslation(params: {
           ) {
             throw singleErr;
           }
+          const errMsg = singleErr instanceof Error ? singleErr.message : String(singleErr || 'Unknown error');
+          lastErrorReason = errMsg
+            .replace(/stealth-tinsel-alpha|kira/gi, 'engine')
+            .slice(0, 180);
           // Rule §2.7: If a single paragraph still fails, mark failed, keep original text, and continue
           console.warn(
             `[translate-poop] Single paragraph ${item.id} failed after retries, keeping original:`,
-            singleErr instanceof Error ? singleErr.message : singleErr
+            lastErrorReason
           );
           (item.seg as EpubSegment).failed = true;
           item.seg.translatedHtml = '';
+          failedInRun += 1;
+          failedThisRun.push(item.ptr);
         }
       };
 
@@ -2373,8 +2427,13 @@ async function runKiraBookTranslation(params: {
 
           for (const item of batchItems) {
             const trText = batchTranslations.get(item.id) || '';
-            item.seg.translatedHtml = sanitizeTranslatedInlineHtml(trText);
+            const sanitized = sanitizeTranslatedInlineHtml(trText);
+            item.seg.translatedHtml = sanitized || sanitizeTranslatedInlineHtml(trText);
+            if (!item.seg.translatedHtml) {
+              throw new Error(`Empty sanitized output in batch for id ${item.id}`);
+            }
             (item.seg as EpubSegment).failed = false;
+            translatedInRun += 1;
             continuity.push({ source: item.sourceText, translated: trText });
             if (continuity.length > 3) continuity.shift();
           }
@@ -2386,6 +2445,11 @@ async function runKiraBookTranslation(params: {
           ) {
             throw batchErr;
           }
+          const bMsg = batchErr instanceof Error ? batchErr.message : String(batchErr || '');
+          console.warn(
+            `[translate-poop] Batch retry -> falling back to single paragraphs:`,
+            bMsg.replace(/stealth-tinsel-alpha|kira/gi, 'engine').slice(0, 160)
+          );
           // Rule §2.7: If 3-paragraph batch still fails or fails validation, retry each paragraph alone
           for (const item of batchItems) {
             await translateOneItemAlone(item);
@@ -2404,6 +2468,22 @@ async function runKiraBookTranslation(params: {
   }
 
   await Promise.all(slices.map((slice) => runWorker(slice)));
+
+  // Guard: NEVER mark an untranslated book as completed if translation produced nothing or mostly failed!
+  if (translatedInRun === 0 || (failedInRun > Math.max(3, Math.floor(pending.length * 0.5)) && translatedInRun < failedInRun)) {
+    for (const ptr of failedThisRun) {
+      const seg = checkpoint.chapters[ptr.chIdx]?.segments[ptr.segIdx];
+      if (seg) {
+        seg.translatedHtml = null;
+        delete (seg as EpubSegment).failed;
+      }
+    }
+    throw new Error(
+      lastErrorReason
+        ? `Poop💩 (beta) could not translate paragraphs (${translatedInRun}/${pending.length} succeeded): ${lastErrorReason}`
+        : `Poop💩 (beta) translation failed (${translatedInRun}/${pending.length} succeeded).`
+    );
+  }
 
   for (const ch of checkpoint.chapters) {
     const remaining = ch.segments.filter((s) => s.translatedHtml === null).length;
