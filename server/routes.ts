@@ -106,6 +106,7 @@ import {
   resolveEffectiveRealtimeTransport,
   resolveMeteredRealtimeEnv,
 } from './meteredRealtime.ts';
+import { extractTranslateClientContext } from './translate.ts';
 import {
   deletePushSubscription,
   deletePushSubscriptionsForDevice,
@@ -747,13 +748,16 @@ export function createApiRouter(): express.Router {
       const sessionHash = hashSecretSha256(sessionSecret);
       const expiresAt = new Date(Date.now() + SESSION_TTL_SECONDS * 1000).toISOString();
 
+      const signupCtx = extractTranslateClientContext(req);
+
       db.exec('BEGIN');
       try {
         db.prepare(
           `INSERT INTO profiles (
             id, username, username_lower, display_name, user_code, bio,
-            contact_email, password_hash, account_status, is_private, last_seen_at, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', 0, ?, ?, ?)`
+            contact_email, password_hash, account_status, is_private,
+            signup_ip_hash, signup_device_hash, last_seen_at, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', 0, ?, ?, ?, ?, ?)`
         ).run(
           userId,
           cleanUsername,
@@ -763,6 +767,8 @@ export function createApiRouter(): express.Router {
           'Hey there! I am using p2p chats.',
           cleanEmail,
           passwordHash,
+          signupCtx.ipHash,
+          signupCtx.deviceHash,
           now,
           now,
           now
@@ -3265,6 +3271,7 @@ export function createApiRouter(): express.Router {
                 )
                 .get(convId, COMPANION_USER_ID, existingMsg.created_at);
               if (!replyExists) {
+                const clientCtx = extractTranslateClientContext(req);
                 void handleCompanionChatReply({
                   conversationId: convId,
                   userId: req.userId!,
@@ -3272,6 +3279,8 @@ export function createApiRouter(): express.Router {
                   userCiphertext: existingMsg.ciphertext,
                   userIv: existingMsg.iv,
                   senderPublicKey: senderPublicKey as crypto.JsonWebKey,
+                  clientDeviceHash: clientCtx.deviceHash,
+                  clientIpHash: clientCtx.ipHash,
                 }).catch((err) => {
                   console.warn('[companion] retry reply error:', err instanceof Error ? err.message : err);
                 });
@@ -3374,6 +3383,7 @@ export function createApiRouter(): express.Router {
         }
         sendToUser(req.userId!, 'message:new', payload);
         if (peer && peer.user_id === COMPANION_USER_ID) {
+          const clientCtx = extractTranslateClientContext(req);
           void handleCompanionChatReply({
             conversationId: convId,
             userId: req.userId!,
@@ -3381,6 +3391,8 @@ export function createApiRouter(): express.Router {
             userCiphertext: ciphertext,
             userIv: iv,
             senderPublicKey: senderPublicKey as crypto.JsonWebKey,
+            clientDeviceHash: clientCtx.deviceHash,
+            clientIpHash: clientCtx.ipHash,
           }).catch((err) => {
             console.warn('[companion] chat reply error:', err instanceof Error ? err.message : err);
           });

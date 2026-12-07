@@ -724,5 +724,29 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS idx_exclusives_sort ON p2p_exclusive_emojis(sort_order ASC, created_at ASC);
   CREATE INDEX IF NOT EXISTS idx_exclusives_active ON p2p_exclusive_emojis(is_active, sort_order ASC);
+
+  -- Additive table: strict 24-hour rolling cooldown & anti-laundering ledger for free Poop keys
+  CREATE TABLE IF NOT EXISTS translate_free_cooldowns (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+    device_hash TEXT,
+    ip_hash TEXT,
+    code_id TEXT NOT NULL,
+    action_type TEXT NOT NULL CHECK (action_type IN ('claimed', 'redeemed')),
+    cooldown_until TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_free_cooldown_user ON translate_free_cooldowns(user_id, cooldown_until DESC);
+  CREATE INDEX IF NOT EXISTS idx_free_cooldown_device ON translate_free_cooldowns(device_hash, cooldown_until DESC);
+  CREATE INDEX IF NOT EXISTS idx_free_cooldown_ip ON translate_free_cooldowns(ip_hash, cooldown_until DESC);
 `);
+
+ensureColumn('profiles', 'signup_ip_hash', 'TEXT');
+ensureColumn('profiles', 'signup_device_hash', 'TEXT');
+ensureColumn('translate_access_codes', 'redeemed_by_user_id', 'TEXT');
+ensureColumn('translate_access_codes', 'redeemed_ip_hash', 'TEXT');
+ensureColumn('translate_poop_daily_claims', 'device_hash', 'TEXT');
+ensureColumn('translate_poop_daily_claims', 'ip_hash', 'TEXT');
+ensureColumn('translate_poop_daily_claims', 'redeemed_at', 'TEXT');
+ensureColumn('translate_poop_daily_claims', 'cooldown_until', 'TEXT');
 

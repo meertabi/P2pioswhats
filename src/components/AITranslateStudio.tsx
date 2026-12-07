@@ -69,6 +69,8 @@ interface DailyPoopKeyStatus {
   claimedToday: boolean;
   claimedNow: boolean;
   alreadyClaimed: boolean;
+  alreadyUsed?: boolean;
+  blockedByDeviceOrIp?: boolean;
   code: string | null;
   codeId: string | null;
   tier: 'poop';
@@ -80,7 +82,18 @@ interface DailyPoopKeyStatus {
   expiresAt: string | null;
   isExpired: boolean;
   remainingSeconds: number;
+  cooldownUntil?: string | null;
+  cooldownRemainingSeconds?: number;
   nextResetAt: string;
+}
+
+function formatCooldownLabel(seconds?: number): string {
+  const s = Math.max(0, Math.floor(seconds || 0));
+  const hrs = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  if (hrs > 0 && mins > 0) return `${hrs}h ${mins}m`;
+  if (hrs > 0) return `${hrs}h`;
+  return `${Math.max(1, mins)}m`;
 }
 
 interface BookContext {
@@ -447,18 +460,27 @@ export function AITranslateStudio() {
       const data = (await res.json()) as DailyPoopKeyStatus;
       setDailyPoopAuthRequired(false);
       setDailyPoop(data);
-      if (data.code && !data.isExpired) {
+      if (data.code && !data.isExpired && !data.alreadyUsed && !data.blockedByDeviceOrIp) {
         setCodeInput(data.code);
       }
-      if (data.claimedNow) {
+      const cdLabel = formatCooldownLabel(data.cooldownRemainingSeconds);
+      if (data.blockedByDeviceOrIp) {
         showToast(
-          `Miko issued today's Poop💩 (beta) key (${data.durationMinutes >= 120 ? '2 hours' : '1 hour'}) and sent it to your chat!`,
+          `A free Poop💩 (beta) pass was already used on this device/network. Please wait ${cdLabel} (24h cooldown).`,
+          'info'
+        );
+      } else if (data.alreadyUsed || data.isExpired || !data.code) {
+        showToast(
+          `Your free Poop💩 (beta) pass was already used. Next free key unlocks in ${cdLabel} (24h cooldown).`,
+          'info'
+        );
+      } else if (data.claimedNow) {
+        showToast(
+          `Miko issued your free Poop💩 (beta) key (${data.durationMinutes >= 120 ? '2 hours' : '1 hour'}) and sent it to your chat!`,
           'success'
         );
-      } else if (data.isExpired) {
-        showToast("You already used today's Poop💩 (beta) key. Ask Miko again tomorrow!", 'info');
       } else {
-        showToast(`Today's Poop💩 (beta) key (${data.code || ''}) is ready!`, 'success');
+        showToast(`Your Poop💩 (beta) key (${data.code}) is ready!`, 'success');
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to request daily key.', 'error');
@@ -781,48 +803,51 @@ export function AITranslateStudio() {
                 </div>
                 <p className="text-xs text-slate-600 dark:text-slate-300">
                   {dailyPoopAuthRequired
-                    ? 'Sign in to ask Miko for 1 free Poop💩 (beta) key every day (1 hour Basic / 2 hours Premium).'
-                    : dailyPoop?.claimedToday && dailyPoop.isExpired
-                      ? "Today's daily Poop💩 (beta) key has already been used — ask Miko again tomorrow!"
-                      : dailyPoop?.claimedToday && dailyPoop.code
-                        ? 'Your 1 key for today is ready (also sent by Miko in chat). Strictly 1 key per user per day.'
-                        : `Ask Miko for today's free key (${dailyPoop?.isPremium ? '2 hours' : '1 hour'} · 1 key/user/day).`}
+                    ? 'Sign in to ask Miko for 1 free Poop💩 (beta) key (1 hour Basic / 2 hours Premium · 24h cooldown after use).'
+                    : dailyPoop?.blockedByDeviceOrIp
+                      ? `A free Poop💩 (beta) pass was already used on this device or network. Cooldown remaining: ${formatCooldownLabel(dailyPoop.cooldownRemainingSeconds)}.`
+                      : dailyPoop?.alreadyUsed || dailyPoop?.isExpired || (dailyPoop?.claimedToday && !dailyPoop.code)
+                        ? `Your free Poop💩 (beta) key has already been used. A fresh free key unlocks in ${formatCooldownLabel(dailyPoop?.cooldownRemainingSeconds)}.`
+                        : dailyPoop?.claimedToday && dailyPoop.code
+                          ? 'Your unused key is ready (also sent by Miko in chat). A 24-hour cooldown starts once activated.'
+                          : `Ask Miko for a free key (${dailyPoop?.isPremium ? '2 hours' : '1 hour'} · 1 key per 24h).`}
                 </p>
               </div>
 
               {!dailyPoopAuthRequired && (
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  {dailyPoop?.claimedToday && dailyPoop.code ? (
+                  {dailyPoop?.blockedByDeviceOrIp || dailyPoop?.alreadyUsed || dailyPoop?.isExpired ? (
+                    <span className="px-3 py-2 rounded-xl bg-amber-500/15 border border-amber-500/30 text-xs font-semibold text-amber-800 dark:text-amber-300 inline-flex items-center gap-1.5 whitespace-nowrap">
+                      <Clock className="w-3.5 h-3.5" />
+                      Cooldown · {formatCooldownLabel(dailyPoop?.cooldownRemainingSeconds)}
+                    </span>
+                  ) : dailyPoop?.claimedToday && dailyPoop.code ? (
                     <>
                       <code className="px-2.5 py-1.5 rounded-xl bg-white dark:bg-[#111B21] border border-amber-500/30 text-xs font-mono font-bold tracking-wider text-slate-900 dark:text-white">
                         {dailyPoop.code}
                       </code>
-                      {!dailyPoop.isExpired && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => void handleCopyDailyPoopCode(dailyPoop.code!)}
-                            className="p-2 rounded-xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
-                            title="Copy daily key"
-                            aria-label="Copy daily Poop key"
-                          >
-                            {copiedDailyPoop ? (
-                              <Check className="w-3.5 h-3.5 text-[#00A884]" />
-                            ) : (
-                              <Copy className="w-3.5 h-3.5" />
-                            )}
-                          </button>
-                          {!dailyPoop.redeemed && (
-                            <button
-                              type="button"
-                              disabled={redeeming}
-                              onClick={() => void redeemCodeValue(dailyPoop.code!)}
-                              className="px-3.5 py-2 rounded-xl bg-[#00A884] hover:bg-[#008f70] disabled:opacity-50 text-white text-xs font-semibold whitespace-nowrap"
-                            >
-                              Activate Now
-                            </button>
-                          )}
-                        </>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyDailyPoopCode(dailyPoop.code!)}
+                        className="p-2 rounded-xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
+                        title="Copy free key"
+                        aria-label="Copy free Poop key"
+                      >
+                        {copiedDailyPoop ? (
+                          <Check className="w-3.5 h-3.5 text-[#00A884]" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                      {!dailyPoop.redeemed && (
+                        <button
+                          type="button"
+                          disabled={redeeming}
+                          onClick={() => void redeemCodeValue(dailyPoop.code!)}
+                          className="px-3.5 py-2 rounded-xl bg-[#00A884] hover:bg-[#008f70] disabled:opacity-50 text-white text-xs font-semibold whitespace-nowrap"
+                        >
+                          Activate Now
+                        </button>
                       )}
                     </>
                   ) : (
@@ -837,7 +862,7 @@ export function AITranslateStudio() {
                       ) : (
                         <Sparkles className="w-3.5 h-3.5" />
                       )}
-                      {claimingDailyPoop ? 'Asking Miko...' : "Ask Miko for Today's Key"}
+                      {claimingDailyPoop ? 'Asking Miko...' : 'Ask Miko for Free Key'}
                     </button>
                   )}
                 </div>

@@ -18,7 +18,6 @@ export default defineConfig(() => {
           'pwa-192x192.png',
           'pwa-512x512.png',
           'pwa-maskable-512x512.png',
-          'assets/aistudio/file_0000000074a48211a5d7bb8a177e724c_74eb6858.png',
           'push-sw.js',
         ],
         manifest: {

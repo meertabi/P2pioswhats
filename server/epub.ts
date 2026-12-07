@@ -186,21 +186,36 @@ function parseAttributes(attrStr: string): Record<string, string> {
   return attrs;
 }
 
-function resolveZipRelativePath(baseFilePath: string, relativeHref: string): string {
-  const cleanHref = decodeURIComponent(relativeHref.split('#')[0].split('?')[0]).trim();
-  const baseDir = path.posix.dirname(baseFilePath);
-  if (!baseDir || baseDir === '.') {
-    return path.posix.normalize(cleanHref).replace(/^\/+/, '');
+function safeDecodeUri(str: string): string {
+  try {
+    return decodeURIComponent(str);
+  } catch {
+    return str;
   }
-  return path.posix.normalize(path.posix.join(baseDir, cleanHref)).replace(/^\/+/, '');
+}
+
+function resolveZipRelativePath(baseFilePath: string, relativeHref: string): string {
+  const cleanHref = safeDecodeUri(relativeHref.split('#')[0].split('?')[0])
+    .replace(/\\/g, '/')
+    .trim();
+  const baseDir = path.posix.dirname(baseFilePath.replace(/\\/g, '/'));
+  if (!baseDir || baseDir === '.') {
+    return path.posix.normalize(cleanHref).replace(/^\/+/, '').replace(/^\.\//, '');
+  }
+  return path.posix.normalize(path.posix.join(baseDir, cleanHref)).replace(/^\/+/, '').replace(/^\.\//, '');
 }
 
 function getZipEntryCaseInsensitive(zip: JSZip, targetPath: string): JSZip.JSZipObject | null {
-  const direct = zip.file(targetPath);
-  if (direct) return direct;
-  const lower = targetPath.toLowerCase();
+  const normalized = targetPath.replace(/\\/g, '/').replace(/^\/+/, '').replace(/^\.\//, '');
+  const candidates = [normalized, safeDecodeUri(normalized)];
+  for (const cand of candidates) {
+    const direct = zip.file(cand);
+    if (direct && !direct.dir) return direct;
+  }
+  const lowerSet = new Set(candidates.map((c) => c.toLowerCase()));
   for (const name of Object.keys(zip.files)) {
-    if (name.toLowerCase() === lower && !zip.files[name].dir) {
+    const cleanName = name.replace(/\\/g, '/').replace(/^\/+/, '').replace(/^\.\//, '').toLowerCase();
+    if (lowerSet.has(cleanName) && !zip.files[name].dir) {
       return zip.files[name];
     }
   }
@@ -256,15 +271,75 @@ function detectLanguageFromTextAndMeta(opfLang: string, sampleText: string): Sup
   return 'English';
 }
 
-const BLOCK_TAGS = new Set(['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote', 'li', 'figcaption', 'dt', 'dd']);
+const DIRECT_BLOCK_TAGS = new Set(['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'figcaption', 'dt', 'caption', 'pre']);
+const HYBRID_CONTAINER_TAGS = new Set(['blockquote', 'li', 'dd', 'td', 'th', 'div', 'section', 'article', 'aside']);
+const ALL_EXTRACT_CANDIDATE_TAGS = new Set([...DIRECT_BLOCK_TAGS, ...HYBRID_CONTAINER_TAGS]);
+const NESTED_BLOCK_RE =
+  /<(?:[a-zA-Z0-9_-]+:)?(?:p|h[1-6]|div|blockquote|li|ul|ol|table|tr|td|th|section|article|aside|figcaption|dt|dd|pre|caption)\b/i;
+const HAS_TRANSLATABLE_TEXT_RE = /(?:\p{L}{2,}|[\u3040-\u30FF\u4E00-\u9FFF])/u;
+
+function stripIgnoredMarkupForCheck(html: string): string {
+  return html
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
+    .replace(/<svg\b[^>]*>[\s\S]*?<\/svg>/gi, '');
+}
+
+function extractBareTextSegmentsFromGap(gapHtml: string, segments: EpubSegment[]): string {
+  if (!HAS_TRANSLATABLE_TEXT_RE.test(gapHtml)) return gapHtml;
+
+  const ignoreOrTagRe =
+    /<!--[\s\S]*?-->|<script\b[^>]*>[\s\S]*?<\/script>|<style\b[^>]*>[\s\S]*?<\/style>|<svg\b[^>]*>[\s\S]*?<\/svg>|<\/?(?:[a-zA-Z0-9_-]+:)?([a-zA-Z0-9-]+)(?:\s+(?:[^>"']|"[^"]*"|'[^']*')*)?\/?>/gi;
+
+  const parts: string[] = [];
+  let lastIdx = 0;
+  let gm: RegExpExecArray | null;
+
+  const pushTextChunk = (rawText: string) => {
+    const decoded = decodeXmlEntities(rawText).replace(/\s+/g, ' ').trim();
+    if (decoded && HAS_TRANSLATABLE_TEXT_RE.test(decoded)) {
+      const leadWs = rawText.match(/^\s*/)?.[0] || '';
+      const trailWs = rawText.match(/\s*$/)?.[0] || '';
+      const segIndex = segments.length;
+      segments.push({
+        id: `seg-${segIndex}`,
+        index: segIndex,
+        tagName: 'span',
+        openTag: '<span class="p2p-inline-seg">',
+        closeTag: '</span>',
+        sourceHtml: rawText.trim(),
+        plainText: decoded,
+        translatedHtml: null,
+      });
+      parts.push(`${leadWs}%%SEG_${segIndex}%%${trailWs}`);
+    } else {
+      parts.push(rawText);
+    }
+  };
+
+  while ((gm = ignoreOrTagRe.exec(gapHtml)) !== null) {
+    if (gm.index > lastIdx) {
+      pushTextChunk(gapHtml.slice(lastIdx, gm.index));
+    }
+    parts.push(gm[0]);
+    lastIdx = ignoreOrTagRe.lastIndex;
+  }
+  if (lastIdx < gapHtml.length) {
+    pushTextChunk(gapHtml.slice(lastIdx));
+  }
+  return parts.join('');
+}
 
 /**
  * Extracts translatable reading segments from chapter XHTML/HTML while building an exact
  * templateHtml preserving all images, SVG illustrations, wrappers, CSS, and head markup.
+ * Supports <p>, headings, blockquotes, lists, table cells, leaf <div>/<section> blocks,
+ * mega-paragraphs with <br><br>, and bare text runs inside <body>.
  */
 function extractChapterSegments(html: string): { templateHtml: string; segments: EpubSegment[] } {
-  const bodyOpenMatch = /<body\b[^>]*>/i.exec(html);
-  const bodyCloseMatch = /<\/body>/i.exec(html);
+  const bodyOpenMatch = /<(?:[a-zA-Z0-9_-]+:)?body\b(?:\s+(?:[^>"']|"[^"]*"|'[^']*')*)?>/i.exec(html);
+  const bodyCloseMatch = /<\/(?:[a-zA-Z0-9_-]+:)?body>/i.exec(html);
 
   const prefix = bodyOpenMatch ? html.slice(0, bodyOpenMatch.index + bodyOpenMatch[0].length) : '';
   const suffix = bodyCloseMatch ? html.slice(bodyCloseMatch.index) : '';
@@ -276,25 +351,36 @@ function extractChapterSegments(html: string): { templateHtml: string; segments:
   const segments: EpubSegment[] = [];
   const outParts: string[] = [];
 
-  const tagRe = /<\/?([a-zA-Z0-9:-]+)(?:\s[^>]*)?\/?>/g;
+  const tokenRe =
+    /<!--[\s\S]*?-->|<script\b[^>]*>[\s\S]*?<\/script>|<style\b[^>]*>[\s\S]*?<\/style>|<svg\b[^>]*>[\s\S]*?<\/svg>|<\/?(?:[a-zA-Z0-9_-]+:)?([a-zA-Z0-9-]+)(?:\s+(?:[^>"']|"[^"]*"|'[^']*')*)?\/?>/gi;
   let cursor = 0;
   let activeBlock: { tagName: string; startIdx: number; openEndIdx: number; openTag: string; depth: number } | null =
     null;
 
+  const pushGap = (gap: string) => {
+    if (!gap) return;
+    outParts.push(extractBareTextSegmentsFromGap(gap, segments));
+  };
+
   let m: RegExpExecArray | null;
-  while ((m = tagRe.exec(bodyContent)) !== null) {
+  while ((m = tokenRe.exec(bodyContent)) !== null) {
+    if (!m[1]) {
+      // Skipped comment / script / style / svg region
+      continue;
+    }
+
     const fullTag = m[0];
     const tagLower = m[1].toLowerCase();
     const isClosing = fullTag.startsWith('</');
     const isSelfClosing = fullTag.endsWith('/>');
 
     if (!activeBlock) {
-      if (!isClosing && !isSelfClosing && BLOCK_TAGS.has(tagLower)) {
-        outParts.push(bodyContent.slice(cursor, m.index));
+      if (!isClosing && !isSelfClosing && ALL_EXTRACT_CANDIDATE_TAGS.has(tagLower)) {
+        pushGap(bodyContent.slice(cursor, m.index));
         activeBlock = {
           tagName: tagLower,
           startIdx: m.index,
-          openEndIdx: tagRe.lastIndex,
+          openEndIdx: tokenRe.lastIndex,
           openTag: fullTag,
           depth: 1,
         };
@@ -311,33 +397,85 @@ function extractChapterSegments(html: string): { templateHtml: string; segments:
       if (activeBlock.depth === 0) {
         const innerHtmlRaw = bodyContent.slice(activeBlock.openEndIdx, m.index);
         const closeTag = fullTag;
+        const strippedForNestCheck = stripIgnoredMarkupForCheck(innerHtmlRaw);
+
+        // If a container element (div, section, blockquote, li, td, etc.) wraps inner block tags,
+        // emit its opening tag untouched and step inside so each inner block is translated cleanly.
+        if (
+          HYBRID_CONTAINER_TAGS.has(activeBlock.tagName) &&
+          NESTED_BLOCK_RE.test(strippedForNestCheck)
+        ) {
+          outParts.push(activeBlock.openTag);
+          cursor = activeBlock.openEndIdx;
+          tokenRe.lastIndex = activeBlock.openEndIdx;
+          activeBlock = null;
+          continue;
+        }
+
         const cleanHtml = stripRubyFurigana(innerHtmlRaw).trim();
         const plain = stripTags(cleanHtml);
         const hasMediaOnly = /<(img|svg|image)\b/i.test(innerHtmlRaw) && plain.length < 2;
 
         if (plain.length > 0 && !hasMediaOnly) {
-          const segIndex = segments.length;
-          segments.push({
-            id: `seg-${segIndex}`,
-            index: segIndex,
-            tagName: activeBlock.tagName,
-            openTag: activeBlock.openTag,
-            closeTag,
-            sourceHtml: cleanHtml,
-            plainText: plain,
-            translatedHtml: null,
-          });
-          outParts.push(`%%SEG_${segIndex}%%`);
+          // Split oversized single paragraphs that use double <br> line breaks into manageable chunks
+          if (cleanHtml.length > 1600 && /<br\s*\/?>\s*<br\s*\/?>/i.test(cleanHtml)) {
+            const brSplitParts = cleanHtml.split(/(<br\s*\/?>\s*<br\s*\/?>)/gi);
+            const rebuilt: string[] = [activeBlock.openTag];
+            for (const part of brSplitParts) {
+              if (/^<br\s*\/?>\s*<br\s*\/?>$/i.test(part)) {
+                rebuilt.push(part);
+                continue;
+              }
+              const partPlain = stripTags(part);
+              if (partPlain.length > 0) {
+                const segIndex = segments.length;
+                segments.push({
+                  id: `seg-${segIndex}`,
+                  index: segIndex,
+                  tagName: 'span',
+                  openTag: '<span class="p2p-br-seg">',
+                  closeTag: '</span>',
+                  sourceHtml: part.trim(),
+                  plainText: partPlain,
+                  translatedHtml: null,
+                });
+                rebuilt.push(`%%SEG_${segIndex}%%`);
+              } else {
+                rebuilt.push(part);
+              }
+            }
+            rebuilt.push(closeTag);
+            outParts.push(rebuilt.join(''));
+          } else {
+            const segIndex = segments.length;
+            segments.push({
+              id: `seg-${segIndex}`,
+              index: segIndex,
+              tagName: activeBlock.tagName,
+              openTag: activeBlock.openTag,
+              closeTag,
+              sourceHtml: cleanHtml,
+              plainText: plain,
+              translatedHtml: null,
+            });
+            outParts.push(`%%SEG_${segIndex}%%`);
+          }
         } else {
-          outParts.push(bodyContent.slice(activeBlock.startIdx, tagRe.lastIndex));
+          outParts.push(bodyContent.slice(activeBlock.startIdx, tokenRe.lastIndex));
         }
-        cursor = tagRe.lastIndex;
+        cursor = tokenRe.lastIndex;
         activeBlock = null;
       }
     }
   }
 
-  outParts.push(bodyContent.slice(cursor));
+  // Handle unclosed trailing block cleanly if malformed XHTML omitted closing tag
+  if (activeBlock) {
+    pushGap(bodyContent.slice(activeBlock.startIdx));
+  } else {
+    pushGap(bodyContent.slice(cursor));
+  }
+
   return {
     templateHtml: `${prefix}${outParts.join('')}${suffix}`,
     segments,
@@ -346,7 +484,8 @@ function extractChapterSegments(html: string): { templateHtml: string; segments:
 
 function parseNcxTitles(ncxXml: string, ncxZipPath: string): Map<string, string> {
   const map = new Map<string, string>();
-  const navPointRe = /<navPoint\b[^>]*>[\s\S]*?<navLabel\b[^>]*>\s*<text\b[^>]*>([\s\S]*?)<\/text>[\s\S]*?<content\b([^>]*)\/?>/gi;
+  const navPointRe =
+    /<(?:[a-zA-Z0-9_-]+:)?navPoint\b[^>]*>[\s\S]*?<(?:[a-zA-Z0-9_-]+:)?navLabel\b[^>]*>\s*<(?:[a-zA-Z0-9_-]+:)?text\b[^>]*>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?text>[\s\S]*?<(?:[a-zA-Z0-9_-]+:)?content\b([^>]*)\/?>/gi;
   let m: RegExpExecArray | null;
   while ((m = navPointRe.exec(ncxXml)) !== null) {
     const label = decodeXmlEntities(m[1].replace(/<[^>]+>/g, '')).trim();
@@ -396,35 +535,51 @@ export async function parseEpubBuffer(buffer: Buffer): Promise<ParsedEpubPackage
     throw new Error('Unable to open EPUB archive. Please upload a valid non-corrupted .epub file.');
   }
 
-  const containerFile = getZipEntryCaseInsensitive(zip, 'META-INF/container.xml');
-  if (!containerFile) {
-    throw new Error('Invalid EPUB package: META-INF/container.xml is missing.');
-  }
-  const containerXml = await containerFile.async('string');
-  const rootfileMatch = /<rootfile\b([^>]*)\/?>/i.exec(containerXml);
-  const rootAttrs = rootfileMatch ? parseAttributes(rootfileMatch[1]) : {};
-  const opfPath = (rootAttrs['full-path'] || '').replace(/^\/+/, '');
-  if (!opfPath) {
-    throw new Error('Invalid EPUB package: root OPF path not declared in container.xml.');
+  // Check for DRM encryption on XHTML/HTML chapter files
+  const encryptionFile = getZipEntryCaseInsensitive(zip, 'META-INF/encryption.xml');
+  if (encryptionFile) {
+    const encXml = await encryptionFile.async('string').catch(() => '');
+    if (/\.(xhtml|html|htm)\b/i.test(encXml) && /EncryptedData/i.test(encXml)) {
+      throw new Error('This EPUB appears to be DRM-protected (encrypted chapters) and cannot be translated.');
+    }
   }
 
-  const opfFile = getZipEntryCaseInsensitive(zip, opfPath);
+  let opfPath = '';
+  const containerFile = getZipEntryCaseInsensitive(zip, 'META-INF/container.xml');
+  if (containerFile) {
+    const containerXml = await containerFile.async('string');
+    const rootfileMatch = /<(?:[a-zA-Z0-9_-]+:)?rootfile\b([^>]*)\/?>/i.exec(containerXml);
+    const rootAttrs = rootfileMatch ? parseAttributes(rootfileMatch[1]) : {};
+    opfPath = safeDecodeUri((rootAttrs['full-path'] || '').replace(/\\/g, '/').replace(/^\/+/, '').replace(/^\.\//, ''));
+  }
+
+  let opfFile = opfPath ? getZipEntryCaseInsensitive(zip, opfPath) : null;
   if (!opfFile) {
-    throw new Error(`Invalid EPUB package: OPF file "${opfPath}" was not found.`);
+    // Fallback: search ZIP directly for .opf package descriptor
+    const fallbackOpfName = Object.keys(zip.files).find(
+      (name) => !zip.files[name].dir && /\.opf$/i.test(name)
+    );
+    if (fallbackOpfName) {
+      opfPath = fallbackOpfName;
+      opfFile = zip.files[fallbackOpfName];
+    }
+  }
+  if (!opfFile || !opfPath) {
+    throw new Error('Invalid EPUB package: OPF package descriptor could not be located.');
   }
   const opfXml = await opfFile.async('string');
 
   // Metadata
-  const titleMatch = /<dc:title\b[^>]*>([\s\S]*?)<\/dc:title>/i.exec(opfXml);
-  const authorMatch = /<dc:creator\b[^>]*>([\s\S]*?)<\/dc:creator>/i.exec(opfXml);
-  const langMatch = /<dc:language\b[^>]*>([\s\S]*?)<\/dc:language>/i.exec(opfXml);
+  const titleMatch = /<(?:[a-zA-Z0-9_-]+:)?title\b[^>]*>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?title>/i.exec(opfXml);
+  const authorMatch = /<(?:[a-zA-Z0-9_-]+:)?creator\b[^>]*>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?creator>/i.exec(opfXml);
+  const langMatch = /<(?:[a-zA-Z0-9_-]+:)?language\b[^>]*>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?language>/i.exec(opfXml);
   const title = (titleMatch ? stripTags(titleMatch[1]) : '') || 'Untitled Book';
   const author = (authorMatch ? stripTags(authorMatch[1]) : '') || 'Unknown Author';
   const opfLanguage = (langMatch ? stripTags(langMatch[1]) : '') || '';
 
   // Cover meta id
   let coverMetaId: string | null = null;
-  const metaRe = /<meta\b([^>]*)\/?>/gi;
+  const metaRe = /<(?:[a-zA-Z0-9_-]+:)?meta\b([^>]*)\/?>/gi;
   let mm: RegExpExecArray | null;
   while ((mm = metaRe.exec(opfXml)) !== null) {
     const attrs = parseAttributes(mm[1] || '');
@@ -443,7 +598,7 @@ export async function parseEpubBuffer(buffer: Buffer): Promise<ParsedEpubPackage
     properties: string;
   }
   const manifestById = new Map<string, ManifestItem>();
-  const itemRe = /<item\b([^>]*)\/?>/gi;
+  const itemRe = /<(?:[a-zA-Z0-9_-]+:)?item\b([^>]*)\/?>/gi;
   let im: RegExpExecArray | null;
   while ((im = itemRe.exec(opfXml)) !== null) {
     const attrs = parseAttributes(im[1] || '');
@@ -527,30 +682,59 @@ export async function parseEpubBuffer(buffer: Buffer): Promise<ParsedEpubPackage
     }
   }
 
-  // Spine items
-  const spineItemIds: string[] = [];
-  const spineMatch = /<spine\b[^>]*>([\s\S]*?)<\/spine>/i.exec(opfXml);
+  // Spine items (namespace-tolerant; fallback to linear="no" or ZIP scan if needed)
+  const linearSpineIds: string[] = [];
+  const allSpineIds: string[] = [];
+  const spineMatch = /<(?:[a-zA-Z0-9_-]+:)?spine\b[^>]*>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?spine>/i.exec(opfXml);
   if (spineMatch) {
-    const itemrefRe = /<itemref\b([^>]*)\/?>/gi;
+    const itemrefRe = /<(?:[a-zA-Z0-9_-]+:)?itemref\b([^>]*)\/?>/gi;
     let rm: RegExpExecArray | null;
     while ((rm = itemrefRe.exec(spineMatch[1])) !== null) {
       const attrs = parseAttributes(rm[1] || '');
-      if (attrs.idref && attrs.linear !== 'no') {
-        spineItemIds.push(attrs.idref);
+      if (!attrs.idref) continue;
+      allSpineIds.push(attrs.idref);
+      if (attrs.linear !== 'no') {
+        linearSpineIds.push(attrs.idref);
       }
     }
   }
 
+  const spineItemIds = linearSpineIds.length > 0 ? linearSpineIds : allSpineIds;
   const chapters: EpubChapter[] = [];
-  const candidateItems: ManifestItem[] =
+  let candidateItems: ManifestItem[] =
     spineItemIds.length > 0
       ? spineItemIds
           .map((id) => manifestById.get(id))
           .filter((it): it is ManifestItem => Boolean(it))
-      : Array.from(manifestById.values()).filter((it) => it.mediaType.includes('html'));
+      : Array.from(manifestById.values()).filter(
+          (it) => it.mediaType.includes('html') || /\.(xhtml|html|htm)$/i.test(it.zipPath)
+        );
+
+  // Last-resort fallback: scan ZIP archive directly for HTML/XHTML content files
+  if (candidateItems.length === 0) {
+    candidateItems = Object.keys(zip.files)
+      .filter(
+        (name) =>
+          !zip.files[name].dir &&
+          !/^META-INF\//i.test(name) &&
+          /\.(xhtml|html|htm)$/i.test(name)
+      )
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
+      .map((zipPath, i) => ({
+        id: `auto-${i}`,
+        href: zipPath,
+        zipPath,
+        mediaType: 'application/xhtml+xml',
+        properties: '',
+      }));
+  }
 
   for (const item of candidateItems) {
-    if (!item.mediaType.includes('html') && !/\.(xhtml|html|htm)$/i.test(item.zipPath)) {
+    const isHtmlLike =
+      item.mediaType.includes('html') ||
+      /\.(xhtml|html|htm)$/i.test(item.zipPath) ||
+      (spineItemIds.includes(item.id) && (item.mediaType.includes('xml') || /\.xml$/i.test(item.zipPath)));
+    if (!isHtmlLike) {
       continue;
     }
     const entry = getZipEntryCaseInsensitive(zip, item.zipPath);
@@ -588,6 +772,10 @@ export async function parseEpubBuffer(buffer: Buffer): Promise<ParsedEpubPackage
 
   if (chapters.length === 0) {
     throw new Error('This EPUB does not contain any readable XHTML/HTML spine chapters.');
+  }
+  const totalExtractedSegments = chapters.reduce((sum, ch) => sum + ch.segments.length, 0);
+  if (totalExtractedSegments === 0) {
+    throw new Error('This EPUB does not contain any translatable text paragraphs (it may be image-only or scanned).');
   }
 
   const sampleText = chapters
@@ -752,9 +940,12 @@ export async function exportTranslatedEpub(params: {
         if (params.mode === 'bilingual') {
           const origBlock = `${seg.openTag}${seg.sourceHtml}${seg.closeTag}`;
           if (trHtml) {
-            const trTag = seg.tagName.startsWith('h') ? seg.tagName : 'p';
+            const isInlineSeg = seg.tagName === 'span';
+            const trTag = isInlineSeg ? 'span' : seg.tagName.startsWith('h') ? seg.tagName : 'p';
             const trOpen = `<${trTag} class="p2p-bilingual-tr" lang="${bcp47}" xml:lang="${bcp47}" dir="${dir}">`;
-            replacement = `${origBlock}\n${trOpen}${trHtml}</${trTag}>`;
+            replacement = isInlineSeg
+              ? `${origBlock} ${trOpen}${trHtml}</${trTag}>`
+              : `${origBlock}\n${trOpen}${trHtml}</${trTag}>`;
           } else {
             replacement = origBlock;
           }
@@ -764,7 +955,7 @@ export async function exportTranslatedEpub(params: {
           replacement = `${nextOpen}${inner}${seg.closeTag}`;
         }
 
-        rendered = rendered.replace(token, replacement);
+        rendered = rendered.replace(token, () => replacement);
       }
 
       rendered = injectDocumentAttributesAndStyle(rendered, bcp47, dir, params.mode);

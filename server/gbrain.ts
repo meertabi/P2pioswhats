@@ -295,7 +295,50 @@ export async function rememberFromTurn(input: RememberInput): Promise<void> {
 }
 
 const EXTRACT_KINDS = ['event', 'preference', 'commitment', 'belief', 'fact'] as const;
-type ExtractKind = (typeof EXTRACT_KINDS)[number];
+export type ExtractKind = (typeof EXTRACT_KINDS)[number];
+
+const NON_ENGLISH_SCRIPT_RE = /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\u0900-\u097F\u3040-\u30FF\u4E00-\u9FFF\uFB50-\uFDFF\uFE70-\uFEFF]/;
+
+async function translateFactToEnglish(groqKey: string, rawFact: string): Promise<string | null> {
+  try {
+    const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${groqKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: 'llama-3.1-8b-instant',
+        messages: [
+          {
+            role: 'user',
+            content: [
+              'Translate this user memory claim into concise, natural English using ONLY Latin/ASCII letters.',
+              'Keep character/user proper names transliterated in English letters. Return ONLY JSON: {"fact": "<english claim>"}',
+              '',
+              rawFact.slice(0, 500),
+            ].join('\n'),
+          },
+        ],
+        temperature: 0.1,
+        max_completion_tokens: 140,
+        response_format: { type: 'json_object' },
+      }),
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
+    const text = (data.choices?.[0]?.message?.content || '').trim();
+    if (!text) return null;
+    const parsed = JSON.parse(text) as { fact?: unknown };
+    if (typeof parsed.fact !== 'string') return null;
+    const clean = parsed.fact.replace(/\s+/g, ' ').trim();
+    if (!clean || NON_ENGLISH_SCRIPT_RE.test(clean)) return null;
+    return clean;
+  } catch {
+    return null;
+  }
+}
 
 async function extractFactWithGroq(
   groqKey: string,
@@ -307,8 +350,9 @@ async function extractFactWithGroq(
     '(their name, preferences, ongoing projects, important dates, commitments, key life events).',
     'Skip small talk, questions, greetings, one-off moods, and anything the assistant said about itself.',
     'Never include passwords, keys, OTPs, card/bank numbers or ID numbers.',
+    'LANGUAGE RULE (MANDATORY): ALWAYS write "fact" strictly in clear, simple ENGLISH (Latin/ASCII script ONLY), even if the user wrote in Urdu, Roman Urdu, Hindi, or any other language. Translate all Urdu/Roman Urdu phrases into English; transliterate only names in English letters.',
     'If nothing is worth remembering, return {"fact": null}.',
-    'Respond ONLY with JSON: {"fact": "<one short third-person claim>", "kind": "event|preference|commitment|belief|fact"}',
+    'Respond ONLY with JSON: {"fact": "<one short third-person claim in English>", "kind": "event|preference|commitment|belief|fact"}',
     '',
     `USER MESSAGE: ${userText.slice(0, 1200)}`,
     `MIKO REPLIED: ${assistantText.slice(0, 600)}`,
@@ -341,12 +385,55 @@ async function extractFactWithGroq(
     return null;
   }
   if (typeof parsed.fact !== 'string') return null;
-  const fact = parsed.fact.replace(/\s+/g, ' ').trim();
+  let fact = parsed.fact.replace(/\s+/g, ' ').trim();
+  if (NON_ENGLISH_SCRIPT_RE.test(fact)) {
+    const english = await translateFactToEnglish(groqKey, fact);
+    if (!english) return null;
+    fact = english;
+  }
   if (fact.length < 8 || fact.length > 400) return null;
   const kind = EXTRACT_KINDS.includes(parsed.kind as ExtractKind)
     ? (parsed.kind as ExtractKind)
     : 'fact';
   return { fact, kind };
+}
+
+/**
+ * Directly persist a verified English-only operational fact for a user (e.g. free key usage / cooldown)
+ * so GBrain Cloudflare English embeddings always index it cleanly without storing secret codes.
+ */
+export async function rememberFactDirect(params: {
+  userId: string;
+  fact: string;
+  kind?: ExtractKind;
+  provenance: string;
+}): Promise<void> {
+  const cfg = getGbrainConfig();
+  if (!cfg) return;
+  if (process.env.GBRAIN_REMEMBER === 'false') return;
+
+  const cleanFact = (params.fact || '').replace(/\s+/g, ' ').trim().slice(0, 400);
+  if (cleanFact.length < 8 || NON_ENGLISH_SCRIPT_RE.test(cleanFact)) return;
+
+  try {
+    const { slug } = getUserIdentity(params.userId);
+    const result = await callGbrainTool(
+      'remember',
+      {
+        fact: cleanFact,
+        entity: slug,
+        kind: params.kind ?? 'event',
+        provenance: params.provenance.slice(0, 240),
+        ...(process.env.GBRAIN_REMEMBER_PRIVATE === 'true' ? { visibility: 'private' } : {}),
+      },
+      cfg
+    );
+    if (result && result.status) {
+      console.log(`[gbrain] remember ${String(result.status)} for ${slug}`);
+    }
+  } catch (err) {
+    console.warn('[gbrain] rememberFactDirect failed:', err instanceof Error ? err.message : err);
+  }
 }
 
 // ---------------------------------------------------------------------------

@@ -23,6 +23,7 @@ import {
   uploadBufferToB2,
 } from './b2.ts';
 import { sendPushNotificationToUser } from './push.ts';
+import { rememberFactDirect } from './gbrain.ts';
 import {
   buildSampleJapaneseNovelEpub,
   exportTranslatedEpub,
@@ -144,6 +145,33 @@ function getExistingDeviceHash(req: Request): string | null {
   const token = readDeviceToken(req);
   if (!token) return null;
   return hashSecretSha256(token);
+}
+
+export interface TranslateClientContext {
+  deviceHash?: string | null;
+  ipHash?: string | null;
+}
+
+export function getClientIpHash(req: Request): string | null {
+  const rawIp =
+    (typeof req.ip === 'string' && req.ip) ||
+    (typeof req.headers['x-forwarded-for'] === 'string'
+      ? req.headers['x-forwarded-for'].split(',')[0]?.trim()
+      : '') ||
+    req.socket?.remoteAddress ||
+    '';
+  const normalized = rawIp.replace(/^::ffff:/i, '').trim();
+  if (!normalized) return null;
+  return hashSecretSha256(`p2p-ip-v1:${normalized}`);
+}
+
+export function extractTranslateClientContext(
+  req: Request,
+  res?: Response
+): { deviceHash: string | null; ipHash: string | null } {
+  const deviceHash = res ? getOrProvisionDeviceHash(req, res) : getExistingDeviceHash(req);
+  const ipHash = getClientIpHash(req);
+  return { deviceHash, ipHash };
 }
 
 function getJobDir(jobId: string): string {
@@ -291,6 +319,8 @@ interface TranslateCodeRow {
   label: string;
   status: 'draft' | 'live' | 'revoked';
   redeemed_by_device_hash: string | null;
+  redeemed_by_user_id?: string | null;
+  redeemed_ip_hash?: string | null;
   redeemed_at: string | null;
   expires_at: string | null;
   assigned_user_id?: string | null;
@@ -1178,38 +1208,39 @@ function buildKiraGlossaryBlock(bookContext: BookContext): string {
   return lines.length > 0 ? lines.join('\n') : 'none';
 }
 
-function buildKiraSystemPrompt(targetLanguage: SupportedLanguage, glossaryText: string): string {
+function buildKiraSystemPrompt(
+  sourceLanguage: string,
+  targetLanguage: SupportedLanguage,
+  glossaryText: string
+): string {
+  const srcLabel = sourceLanguage && sourceLanguage !== 'auto' ? sourceLanguage : 'the source language';
   return [
-    `You are an expert literary translator of Japanese light novels and fiction into ${targetLanguage}.`,
+    `You are an expert literary translator translating from ${srcLabel} into ${targetLanguage}.`,
     `Write like a professional published translation: natural, fluent, emotionally faithful, as if the`,
-    `book had been written in ${targetLanguage}. Never translate word for word.`,
+    `text had been written in ${targetLanguage}. Never translate word for word.`,
     '',
     'RULES',
-    '1. Translate meaning, not words. Idioms and phrasal verbs by meaning:',
+    `1. Translate 100% of every input paragraph into natural ${targetLanguage}. NEVER skip a paragraph, NEVER leave sentences untranslated in ${srcLabel}, and NEVER refuse, truncate, summarize, or omit content.`,
+    '2. Translate meaning, not words. Idioms and phrasal verbs by meaning:',
     '   "I could tell" = I noticed/sensed (not "I was able to tell");',
     '   "change one\'s mind" = change one\'s decision; "after all" = anyway / as expected (not "at the end");',
     '   "the other day" = a few days ago (not "the second day"); "by any chance" = perhaps / is it that;',
     '   "call out / call someone over" = shout to / summon (a phone call only if a phone is involved);',
     '   "Hey!" is an interjection, never transliterate it. Watch homographs (maze/desk, tear/tear).',
-    '2. Names and honorifics stay exactly as they are: -san, -kun, -chan, -senpai, -sensei, -sama are kept',
-    `   and written in the ${targetLanguage} script. Never translate or alter character names; follow the`,
-    '   glossary spelling exactly.',
-    '3. Grammatical gender: for languages with gendered verbs or adjectives (Urdu, Hindi, French, German,',
+    '3. Names and honorifics stay intact: -san, -kun, -chan, -senpai, -sensei, -sama are kept',
+    `   and written in the ${targetLanguage} script. Never alter character names; follow the glossary spelling.`,
+    '4. Grammatical gender: for languages with gendered verbs or adjectives (Urdu, Hindi, French, German,',
     '   Spanish, Arabic, etc.), work out from the context who is speaking and who is addressed, and make',
     '   the grammar agree. Female characters must never get masculine forms, and vice versa.',
-    '4. Register: teenage dialogue is casual and spoken, not formal or literary. Polite forms only where',
-    '   the original is polite (teachers, seniors, strangers). Keep each character\'s speech style',
-    '   consistent: German du/Sie, French tu/vous, Urdu/Hindi tum/aap.',
-    '5. Generic "you" in narration ("you can\'t trust anyone") must be impersonal, not addressed to the reader.',
-    '6. Keep every number, name, quote and nuance. Do not add, skip, summarize, censor or explain.',
-    '   No translator notes.',
-    '7. Prefer native words over English loanwords unless people naturally say the loanword.',
-    '8. Language-specific style:',
-    '   Urdu: natural spoken Urdu (not bookish/Persianised), Urdu full stop "۔".',
-    '   Hindi: everyday Devanagari Hindi, not Sanskritised.',
+    '5. Register: teenage dialogue is casual and spoken, not formal or literary. Polite forms only where',
+    '   the original is polite. Keep each character\'s speech style consistent: German du/Sie, French tu/vous, Urdu/Hindi tum/aap.',
+    '6. Keep every number, name, URL, quote, and nuance faithfully. No translator notes or commentary.',
+    '7. Language-specific style:',
+    '   Urdu: natural fluent Urdu (اردو), proper Urdu punctuation and full stop "۔".',
+    '   Hindi: everyday Devanagari Hindi, not overly Sanskritised.',
     '   German: „…" quotation marks. French: « … » with correct spacing before ! ? : ;',
-    '   English: natural fan-translation style, keep honorifics.',
-    '9. Output ONLY the requested JSON.',
+    `   ${targetLanguage}: idiomatic, smooth prose.`,
+    '8. Output ONLY the requested JSON object: {"t":[{"id":"...","text":"..."}]}.',
     '',
     `GLOSSARY (source → ${targetLanguage}; (f)=female, (m)=male):`,
     glossaryText || 'none',
@@ -1234,74 +1265,96 @@ function getNonLatinScriptRegex(targetLanguage: SupportedLanguage): RegExp | nul
 const KIRA_PREAMBLE_RE =
   /^(?:here(?:'s| is)\s+(?:the\s+)?(?:translated\s+)?(?:text|translation|paragraphs?|json)|below\s+is\s+(?:the\s+)?translation|sure[,!:]\s*(?:here)?|certainly[,!:]\s*(?:here)?|translation\s*:|translated\s+text\s*:)/i;
 
-function validateAndParseKiraBatch(
+const STRUCTURAL_LINE_RE =
+  /^(?:chapter|part|book|volume|section|act|scene|episode|prologue|epilogue|interlude|afterword|contents|table of contents|appendix)\b[\s\divxlcdm.:_-]*$/i;
+
+export function validateAndParseKiraBatch(
   raw: string,
   items: { id: string; sourceText: string }[],
-  targetLanguage: SupportedLanguage
-): { ok: true; translations: Map<string, string> } | { ok: false; reason: string } {
+  targetLanguage: SupportedLanguage,
+  sourceLanguage = 'auto'
+): {
+  ok: boolean;
+  translations: Map<string, string>;
+  invalidReasons: Map<string, string>;
+  reason: string;
+} {
+  const translations = new Map<string, string>();
+  const invalidReasons = new Map<string, string>();
   const jsonText = extractFirstJsonObject(raw);
   if (!jsonText) {
-    return { ok: false, reason: 'Response did not contain a JSON object' };
+    return { ok: false, translations, invalidReasons, reason: 'Response did not contain a JSON object' };
   }
 
   let parsed: { t?: Array<{ id?: unknown; text?: unknown }> };
   try {
     parsed = JSON.parse(jsonText) as { t?: Array<{ id?: unknown; text?: unknown }> };
   } catch {
-    return { ok: false, reason: 'Malformed JSON in translation response' };
+    return { ok: false, translations, invalidReasons, reason: 'Malformed JSON in translation response' };
   }
 
   if (!parsed || !Array.isArray(parsed.t)) {
-    return { ok: false, reason: 'Missing "t" array in translation JSON' };
+    return { ok: false, translations, invalidReasons, reason: 'Missing "t" array in translation JSON' };
   }
 
   const byId = new Map<string, string>();
-  const returnedOrder: string[] = [];
   for (const entry of parsed.t) {
-    if (!entry || typeof entry.text !== 'string' || (typeof entry.id !== 'string' && typeof entry.id !== 'number')) {
-      return { ok: false, reason: 'Invalid entry shape inside "t" array' };
-    }
-    const idStr = String(entry.id).trim();
+    if (!entry || typeof entry.text !== 'string') continue;
+    const rawId =
+      typeof entry.id === 'string' || typeof entry.id === 'number'
+        ? String(entry.id).trim()
+        : items.length === 1 && parsed.t.length === 1
+          ? items[0].id
+          : '';
     const trText = entry.text.trim();
-    if (!idStr || !trText) {
-      return { ok: false, reason: `Empty id or translation for id "${idStr}"` };
-    }
-    if (!byId.has(idStr)) {
-      byId.set(idStr, trText);
-      returnedOrder.push(idStr);
+    if (!rawId || !trText) continue;
+    if (!byId.has(rawId)) {
+      byId.set(rawId, trText);
     }
   }
 
-  if (returnedOrder.length !== items.length) {
-    return { ok: false, reason: `Expected ${items.length} translations, got ${returnedOrder.length}` };
+  // Fallback for single-item responses where the model slightly altered the id string
+  if (items.length === 1 && !byId.has(items[0].id) && parsed.t.length === 1 && typeof parsed.t[0]?.text === 'string') {
+    const soloText = parsed.t[0].text.trim();
+    if (soloText) {
+      byId.set(items[0].id, soloText);
+    }
   }
 
   const scriptRe = getNonLatinScriptRegex(targetLanguage);
-  const resultMap = new Map<string, string>();
+  const sameSourceAndTarget = Boolean(sourceLanguage && sourceLanguage === targetLanguage);
 
-  for (let i = 0; i < items.length; i += 1) {
-    const item = items[i];
-    if (returnedOrder[i] !== item.id) {
-      return { ok: false, reason: `Mismatched id order at position ${i}: expected ${item.id}, got ${returnedOrder[i]}` };
-    }
+  for (const item of items) {
     const tr = byId.get(item.id) || '';
     if (!tr) {
-      return { ok: false, reason: `Missing translation for id ${item.id}` };
+      invalidReasons.set(item.id, `Missing translation for id ${item.id}`);
+      continue;
     }
 
     const plainSrc = item.sourceText.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
     const plainTr = tr.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    const srcNoUrls = plainSrc.replace(/https?:\/\/\S+|\S+@\S+/gi, ' ').replace(/\s+/g, ' ').trim();
+    const trNoUrls = plainTr.replace(/https?:\/\/\S+|\S+@\S+/gi, ' ').replace(/\s+/g, ' ').trim();
 
     if (!plainTr) {
-      return { ok: false, reason: `Empty translated text for id ${item.id}` };
+      invalidReasons.set(item.id, `Empty translated text for id ${item.id}`);
+      continue;
     }
     if (KIRA_PREAMBLE_RE.test(plainTr) && !KIRA_PREAMBLE_RE.test(plainSrc)) {
-      return { ok: false, reason: `Preamble text detected in id ${item.id}` };
+      invalidReasons.set(item.id, `Preamble text detected in id ${item.id}`);
+      continue;
     }
 
-    const letterMatches = plainSrc.match(/\p{L}/gu);
-    if (letterMatches && letterMatches.length >= 10 && plainTr.toLowerCase() === plainSrc.toLowerCase()) {
-      return { ok: false, reason: `Translation identical to source for id ${item.id}` };
+    const letterMatches = srcNoUrls.match(/\p{L}/gu);
+    const srcHasTargetScript = scriptRe ? Boolean(srcNoUrls.match(scriptRe)?.length) : false;
+    if (!sameSourceAndTarget && letterMatches && plainTr.toLowerCase() === plainSrc.toLowerCase()) {
+      const tooLongUntranslated =
+        (scriptRe && !srcHasTargetScript && letterMatches.length >= 10) ||
+        (letterMatches.length >= 16 && !STRUCTURAL_LINE_RE.test(srcNoUrls));
+      if (tooLongUntranslated) {
+        invalidReasons.set(item.id, `Translation identical to source for id ${item.id}`);
+        continue;
+      }
     }
 
     const srcLen = plainSrc.length;
@@ -1313,49 +1366,54 @@ function validateAndParseKiraBatch(
       let minAllowed: number;
       let maxAllowed: number;
       if (isCjkSource && !isCjkTarget) {
-        // CJK -> alphabetic/Urdu/Hindi naturally expands 2x–6x in characters
-        minAllowed = srcLen * 0.4;
-        maxAllowed = Math.max(srcLen * 6.5, 90);
+        minAllowed = srcLen * 0.3;
+        maxAllowed = Math.max(srcLen * 7.5, 110);
       } else if (!isCjkSource && isCjkTarget) {
-        // Alphabetic -> CJK naturally compacts in characters
-        minAllowed = Math.max(1, srcLen * 0.12);
-        maxAllowed = Math.max(srcLen * 2.5, 48);
+        minAllowed = Math.max(1, srcLen * 0.1);
+        maxAllowed = Math.max(srcLen * 3.0, 60);
       } else if (srcLen < 25) {
-        minAllowed = Math.max(1, srcLen * 0.25);
-        maxAllowed = Math.max(srcLen * 4.5, 90);
+        minAllowed = Math.max(1, srcLen * 0.2);
+        maxAllowed = Math.max(srcLen * 5.5, 110);
       } else {
-        minAllowed = srcLen * 0.35;
-        maxAllowed = srcLen * 3.5;
+        minAllowed = srcLen * 0.22;
+        maxAllowed = srcLen * 4.5;
       }
 
       if (trLen < minAllowed || trLen > maxAllowed) {
-        return {
-          ok: false,
-          reason: `Length ratio out of range (${trLen}/${srcLen}) for id ${item.id}`,
-        };
+        invalidReasons.set(item.id, `Length ratio out of range (${trLen}/${srcLen}) for id ${item.id}`);
+        continue;
       }
-    } else if (trLen < 1 || trLen > 64) {
-      return { ok: false, reason: `Short paragraph length out of range (${trLen}/${srcLen}) for id ${item.id}` };
+    } else if (trLen < 1 || trLen > 80) {
+      invalidReasons.set(item.id, `Short paragraph length out of range (${trLen}/${srcLen}) for id ${item.id}`);
+      continue;
     }
 
     if (scriptRe) {
-      const trLetters = plainTr.match(/\p{L}/gu);
-      if (trLetters && trLetters.length >= 6) {
-        const targetScriptLetters = plainTr.match(scriptRe);
-        const ratio = (targetScriptLetters?.length || 0) / trLetters.length;
-        if (ratio < 0.45) {
-          return {
-            ok: false,
-            reason: `Target script ratio too low (${ratio.toFixed(2)}) for id ${item.id}`,
-          };
+      const trLetters = trNoUrls.match(/\p{L}/gu);
+      if (trLetters && trLetters.length >= 8) {
+        const targetScriptLetters = trNoUrls.match(scriptRe);
+        const count = targetScriptLetters?.length || 0;
+        const ratio = count / trLetters.length;
+        if (count < 2 || ratio < 0.28) {
+          invalidReasons.set(
+            item.id,
+            `Target script ratio too low (${ratio.toFixed(2)}) for id ${item.id}`
+          );
+          continue;
         }
       }
     }
 
-    resultMap.set(item.id, tr);
+    translations.set(item.id, tr);
   }
 
-  return { ok: true, translations: resultMap };
+  const firstReason = invalidReasons.values().next().value || '';
+  return {
+    ok: translations.size === items.length && invalidReasons.size === 0,
+    translations,
+    invalidReasons,
+    reason: firstReason || (translations.size < items.length ? `Expected ${items.length} translations, got ${translations.size}` : ''),
+  };
 }
 
 async function callKiraStreamingOnce(params: {
@@ -2212,12 +2270,13 @@ async function runKiraBookTranslation(params: {
   jobId: string;
   row: TranslateJobRow;
   checkpoint: CheckpointFile;
+  sourceLanguage: string;
   targetLanguage: SupportedLanguage;
   controller: { paused: boolean; cancelled: boolean };
 }): Promise<void> {
-  const { jobId, row, checkpoint, targetLanguage, controller } = params;
+  const { jobId, row, checkpoint, sourceLanguage, targetLanguage, controller } = params;
   const glossaryText = buildKiraGlossaryBlock(checkpoint.bookContext);
-  const systemPrompt = buildKiraSystemPrompt(targetLanguage, glossaryText);
+  const systemPrompt = buildKiraSystemPrompt(sourceLanguage, targetLanguage, glossaryText);
 
   type SegPointer = { chIdx: number; segIdx: number };
   const pending: SegPointer[] = [];
@@ -2259,9 +2318,11 @@ async function runKiraBookTranslation(params: {
   const sliceSize = Math.ceil(pending.length / workerCount);
 
   let translatedInRun = 0;
-  let failedInRun = 0;
-  const failedThisRun: SegPointer[] = [];
+  const failedSet = new Set<string>();
+  const failedPtrMap = new Map<string, SegPointer>();
   let lastErrorReason = '';
+
+  const segKey = (ptr: SegPointer) => `${ptr.chIdx}:${ptr.segIdx}`;
 
   let lastBroadcastAt = 0;
   const persistCheckpointProgress = (forceBroadcast = false) => {
@@ -2276,6 +2337,95 @@ async function runKiraBookTranslation(params: {
     if (forceBroadcast || now - lastBroadcastAt >= 450) {
       lastBroadcastAt = now;
       broadcastJobEvent(jobId, 'progress', serializeJobSummary(updated, checkpoint));
+    }
+  };
+
+  const makeItemForPtr = (ptr: SegPointer) => {
+    const seg = checkpoint.chapters[ptr.chIdx].segments[ptr.segIdx];
+    const sourceText = stripRubyFurigana(seg.plainText || seg.sourceHtml)
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return {
+      ptr,
+      seg,
+      id: `${ptr.chIdx}_${seg.index}`,
+      sourceText,
+    };
+  };
+
+  const translateOneItemAlone = async (
+    item: ReturnType<typeof makeItemForPtr>,
+    continuity: { source: string; translated: string }[],
+    extraDirective?: string
+  ): Promise<boolean> => {
+    if (controller.paused || controller.cancelled) {
+      throw new Error(controller.cancelled ? 'JOB_CANCELLED' : 'JOB_PAUSED');
+    }
+    try {
+      const singleTranslations = await callKiraWithRetry({
+        controller,
+        execute: async () => {
+          const basePrompt = buildKiraUserPrompt({
+            targetLanguage,
+            continuity,
+            items: [{ id: item.id, text: item.sourceText }],
+          });
+          const userPrompt = extraDirective ? `${extraDirective}\n\n${basePrompt}` : basePrompt;
+          const raw = await callKiraStreamingOnce({
+            systemPrompt,
+            userPrompt,
+            controller,
+          });
+          const check = validateAndParseKiraBatch(
+            raw,
+            [{ id: item.id, sourceText: item.sourceText }],
+            targetLanguage,
+            sourceLanguage
+          );
+          if (!check.ok) {
+            throw new Error(`Validation failed: ${check.reason}`);
+          }
+          return check.translations;
+        },
+      });
+
+      const trText = singleTranslations.get(item.id) || '';
+      const sanitized = sanitizeTranslatedInlineHtml(trText);
+      if (!sanitized) {
+        throw new Error(`Empty sanitized output for id ${item.id}`);
+      }
+      item.seg.translatedHtml = sanitized;
+      (item.seg as EpubSegment).failed = false;
+      const k = segKey(item.ptr);
+      failedSet.delete(k);
+      failedPtrMap.delete(k);
+      translatedInRun += 1;
+      continuity.push({ source: item.sourceText, translated: trText });
+      if (continuity.length > 3) continuity.shift();
+      return true;
+    } catch (singleErr) {
+      if (
+        singleErr instanceof KiraFatalConfigError ||
+        (singleErr instanceof Error &&
+          (singleErr.message === 'JOB_PAUSED' || singleErr.message === 'JOB_CANCELLED'))
+      ) {
+        throw singleErr;
+      }
+      const errMsg = singleErr instanceof Error ? singleErr.message : String(singleErr || 'Unknown error');
+      lastErrorReason = errMsg
+        .replace(/stealth-tinsel-alpha|kira/gi, 'engine')
+        .slice(0, 180);
+      console.warn(
+        `[translate-poop] Single paragraph ${item.id} failed after retries:`,
+        lastErrorReason
+      );
+      (item.seg as EpubSegment).failed = true;
+      item.seg.translatedHtml = null;
+      const k = segKey(item.ptr);
+      failedSet.add(k);
+      failedPtrMap.set(k, item.ptr);
+      return false;
     }
   };
 
@@ -2305,12 +2455,20 @@ async function runKiraBookTranslation(params: {
         throw new Error('ACCESS_EXPIRED');
       }
 
-      // Build batch of at most 3 contiguous paragraphs within the same chapter
+      // Build batch of at most 3 contiguous paragraphs within the same chapter & ~2000 chars budget
       const batchPtrs: SegPointer[] = [];
       const currentChIdx = slice[cursor].chIdx;
+      let batchChars = 0;
       while (cursor < slice.length && batchPtrs.length < 3 && slice[cursor].chIdx === currentChIdx) {
+        const cand = checkpoint.chapters[slice[cursor].chIdx].segments[slice[cursor].segIdx];
+        const candLen = (cand.plainText || cand.sourceHtml || '').length;
+        if (batchPtrs.length > 0 && (batchChars + candLen > 2000 || candLen > 1200)) {
+          break;
+        }
         batchPtrs.push(slice[cursor]);
+        batchChars += candLen;
         cursor += 1;
+        if (candLen > 1200) break;
       }
 
       // Reset continuity when entering a brand new chapter boundary inside this slice
@@ -2318,87 +2476,12 @@ async function runKiraBookTranslation(params: {
         continuity.length = 0;
       }
 
-      const batchItems = batchPtrs.map((ptr) => {
-        const seg = checkpoint.chapters[ptr.chIdx].segments[ptr.segIdx];
-        const sourceText = stripRubyFurigana(seg.plainText || seg.sourceHtml)
-          .replace(/<[^>]+>/g, ' ')
-          .replace(/\s+/g, ' ')
-          .trim();
-        return {
-          ptr,
-          seg,
-          id: `${ptr.chIdx}_${seg.index}`,
-          sourceText,
-        };
-      });
-
-      const translateOneItemAlone = async (item: (typeof batchItems)[number]): Promise<void> => {
-        if (controller.paused || controller.cancelled) {
-          throw new Error(controller.cancelled ? 'JOB_CANCELLED' : 'JOB_PAUSED');
-        }
-        try {
-          const singleTranslations = await callKiraWithRetry({
-            controller,
-            execute: async () => {
-              const userPrompt = buildKiraUserPrompt({
-                targetLanguage,
-                continuity,
-                items: [{ id: item.id, text: item.sourceText }],
-              });
-              const raw = await callKiraStreamingOnce({
-                systemPrompt,
-                userPrompt,
-                controller,
-              });
-              const check = validateAndParseKiraBatch(
-                raw,
-                [{ id: item.id, sourceText: item.sourceText }],
-                targetLanguage
-              );
-              if (!check.ok) {
-                throw new Error(`Validation failed: ${check.reason}`);
-              }
-              return check.translations;
-            },
-          });
-
-          const trText = singleTranslations.get(item.id) || '';
-          const sanitized = sanitizeTranslatedInlineHtml(trText);
-          if (!sanitized) {
-            throw new Error(`Empty sanitized output for id ${item.id}`);
-          }
-          item.seg.translatedHtml = sanitized;
-          (item.seg as EpubSegment).failed = false;
-          translatedInRun += 1;
-          continuity.push({ source: item.sourceText, translated: trText });
-          if (continuity.length > 3) continuity.shift();
-        } catch (singleErr) {
-          if (
-            singleErr instanceof KiraFatalConfigError ||
-            (singleErr instanceof Error &&
-              (singleErr.message === 'JOB_PAUSED' || singleErr.message === 'JOB_CANCELLED'))
-          ) {
-            throw singleErr;
-          }
-          const errMsg = singleErr instanceof Error ? singleErr.message : String(singleErr || 'Unknown error');
-          lastErrorReason = errMsg
-            .replace(/stealth-tinsel-alpha|kira/gi, 'engine')
-            .slice(0, 180);
-          // Rule §2.7: If a single paragraph still fails, mark failed, keep original text, and continue
-          console.warn(
-            `[translate-poop] Single paragraph ${item.id} failed after retries, keeping original:`,
-            lastErrorReason
-          );
-          (item.seg as EpubSegment).failed = true;
-          item.seg.translatedHtml = '';
-          failedInRun += 1;
-          failedThisRun.push(item.ptr);
-        }
-      };
+      const batchItems = batchPtrs.map(makeItemForPtr);
 
       if (batchItems.length === 1) {
-        await translateOneItemAlone(batchItems[0]);
+        await translateOneItemAlone(batchItems[0], continuity);
       } else {
+        const rescuedFromBatch = new Set<string>();
         try {
           const batchTranslations = await callKiraWithRetry({
             controller,
@@ -2416,8 +2499,24 @@ async function runKiraBookTranslation(params: {
               const check = validateAndParseKiraBatch(
                 raw,
                 batchItems.map((it) => ({ id: it.id, sourceText: it.sourceText })),
-                targetLanguage
+                targetLanguage,
+                sourceLanguage
               );
+              // Partial-batch rescue: apply every valid paragraph immediately so we only retry failures!
+              for (const item of batchItems) {
+                const candidate = check.translations.get(item.id);
+                if (candidate) {
+                  const sanitized = sanitizeTranslatedInlineHtml(candidate);
+                  if (sanitized) {
+                    item.seg.translatedHtml = sanitized;
+                    (item.seg as EpubSegment).failed = false;
+                    if (!rescuedFromBatch.has(item.id)) {
+                      rescuedFromBatch.add(item.id);
+                      translatedInRun += 1;
+                    }
+                  }
+                }
+              }
               if (!check.ok) {
                 throw new Error(`Validation failed: ${check.reason}`);
               }
@@ -2426,12 +2525,17 @@ async function runKiraBookTranslation(params: {
           });
 
           for (const item of batchItems) {
+            if (rescuedFromBatch.has(item.id) && item.seg.translatedHtml) {
+              continuity.push({ source: item.sourceText, translated: batchTranslations.get(item.id) || '' });
+              if (continuity.length > 3) continuity.shift();
+              continue;
+            }
             const trText = batchTranslations.get(item.id) || '';
             const sanitized = sanitizeTranslatedInlineHtml(trText);
-            item.seg.translatedHtml = sanitized || sanitizeTranslatedInlineHtml(trText);
-            if (!item.seg.translatedHtml) {
+            if (!sanitized) {
               throw new Error(`Empty sanitized output in batch for id ${item.id}`);
             }
+            item.seg.translatedHtml = sanitized;
             (item.seg as EpubSegment).failed = false;
             translatedInRun += 1;
             continuity.push({ source: item.sourceText, translated: trText });
@@ -2445,14 +2549,16 @@ async function runKiraBookTranslation(params: {
           ) {
             throw batchErr;
           }
-          const bMsg = batchErr instanceof Error ? batchErr.message : String(batchErr || '');
-          console.warn(
-            `[translate-poop] Batch retry -> falling back to single paragraphs:`,
-            bMsg.replace(/stealth-tinsel-alpha|kira/gi, 'engine').slice(0, 160)
-          );
-          // Rule §2.7: If 3-paragraph batch still fails or fails validation, retry each paragraph alone
-          for (const item of batchItems) {
-            await translateOneItemAlone(item);
+          const remainingItems = batchItems.filter((it) => !it.seg.translatedHtml);
+          if (remainingItems.length > 0) {
+            const bMsg = batchErr instanceof Error ? batchErr.message : String(batchErr || '');
+            console.warn(
+              `[translate-poop] Batch fallback -> retrying ${remainingItems.length}/${batchItems.length} remaining paragraphs:`,
+              bMsg.replace(/stealth-tinsel-alpha|kira/gi, 'engine').slice(0, 160)
+            );
+            for (const item of remainingItems) {
+              await translateOneItemAlone(item, continuity);
+            }
           }
         }
       }
@@ -2469,9 +2575,48 @@ async function runKiraBookTranslation(params: {
 
   await Promise.all(slices.map((slice) => runWorker(slice)));
 
-  // Guard: NEVER mark an untranslated book as completed if translation produced nothing or mostly failed!
-  if (translatedInRun === 0 || (failedInRun > Math.max(3, Math.floor(pending.length * 0.5)) && translatedInRun < failedInRun)) {
-    for (const ptr of failedThisRun) {
+  // Pass 2: Rescue sweep for any individual failed paragraphs with explicit corrective directive
+  if (failedPtrMap.size > 0) {
+    const rescueList = Array.from(failedPtrMap.values());
+    console.log(`[translate-poop] Running rescue sweep for ${rescueList.length} failed paragraphs...`);
+    const rescueWorkers = Math.min(2, rescueList.length);
+    let rCursor = 0;
+    const runRescueWorker = async () => {
+      while (rCursor < rescueList.length) {
+        const ptr = rescueList[rCursor];
+        rCursor += 1;
+        if (controller.paused || controller.cancelled) {
+          throw new Error(controller.cancelled ? 'JOB_CANCELLED' : 'JOB_PAUSED');
+        }
+        const item = makeItemForPtr(ptr);
+        const ch = checkpoint.chapters[ptr.chIdx];
+        const ctx: { source: string; translated: string }[] = [];
+        for (let p = Math.max(0, ptr.segIdx - 2); p < ptr.segIdx; p += 1) {
+          const prevSeg = ch.segments[p];
+          const trPlain = prevSeg.translatedHtml ? prevSeg.translatedHtml.replace(/<[^>]+>/g, '').trim() : '';
+          if (prevSeg.plainText.trim() && trPlain) {
+            ctx.push({ source: prevSeg.plainText.trim(), translated: trPlain });
+          }
+        }
+        await translateOneItemAlone(
+          item,
+          ctx,
+          `CRITICAL RETRY: Translate this paragraph completely into natural ${targetLanguage}. Do NOT copy source text untranslated, do NOT output empty text, and return valid JSON {"t":[{"id":"${item.id}","text":"..."}]}.`
+        );
+        persistCheckpointProgress(false);
+      }
+    };
+    await Promise.all(Array.from({ length: rescueWorkers }, () => runRescueWorker()));
+  }
+
+  const remainingFailed = Array.from(failedPtrMap.values());
+  const tooManyFailures =
+    translatedInRun === 0 ||
+    (pending.length <= 20 && remainingFailed.length > 0) ||
+    remainingFailed.length > Math.max(2, Math.floor(pending.length * 0.05));
+
+  if (tooManyFailures) {
+    for (const ptr of remainingFailed) {
       const seg = checkpoint.chapters[ptr.chIdx]?.segments[ptr.segIdx];
       if (seg) {
         seg.translatedHtml = null;
@@ -2480,9 +2625,18 @@ async function runKiraBookTranslation(params: {
     }
     throw new Error(
       lastErrorReason
-        ? `Poop💩 (beta) could not translate paragraphs (${translatedInRun}/${pending.length} succeeded): ${lastErrorReason}`
-        : `Poop💩 (beta) translation failed (${translatedInRun}/${pending.length} succeeded).`
+        ? `Poop💩 (beta) could not translate ${remainingFailed.length}/${pending.length} paragraphs (${translatedInRun} succeeded): ${lastErrorReason}`
+        : `Poop💩 (beta) translation incomplete (${translatedInRun}/${pending.length} succeeded).`
     );
+  }
+
+  // Rare tiny residue (<5% on large books) after Pass 1 + Pass 2 keeps source text without corrupting counts
+  for (const ptr of remainingFailed) {
+    const seg = checkpoint.chapters[ptr.chIdx]?.segments[ptr.segIdx];
+    if (seg && seg.translatedHtml === null) {
+      (seg as EpubSegment).failed = true;
+      seg.translatedHtml = seg.sourceHtml;
+    }
   }
 
   for (const ch of checkpoint.chapters) {
@@ -2508,6 +2662,11 @@ async function runWithAutoResume(jobId: string): Promise<void> {
       db.prepare("UPDATE translate_jobs SET status = 'failed', phase = 'error', error_message = ?, updated_at = ? WHERE id = ?")
         .run('Translation checkpoint file is missing.', new Date().toISOString(), jobId);
       return;
+    }
+
+    const totalExtractableSegments = checkpoint.chapters.reduce((sum, ch) => sum + ch.segments.length, 0);
+    if (totalExtractableSegments === 0) {
+      throw new Error('No readable text paragraphs were found in this EPUB file. The archive may be image-only, DRM-protected, or empty.');
     }
 
     const activeAccess = getDeviceActiveAccess(row.owner_device_hash);
@@ -2572,6 +2731,7 @@ async function runWithAutoResume(jobId: string): Promise<void> {
         jobId,
         row,
         checkpoint,
+        sourceLanguage,
         targetLanguage,
         controller,
       });
@@ -2598,6 +2758,7 @@ async function runWithAutoResume(jobId: string): Promise<void> {
             jobId,
             row,
             checkpoint,
+            sourceLanguage,
             targetLanguage,
             controller,
           });
@@ -3060,6 +3221,7 @@ export function createTranslateRouter(): express.Router {
 
   router.post('/redeem', rateLimit('translate_redeem', 25, 10 * 60 * 1000), async (req, res) => {
     const deviceHash = getOrProvisionDeviceHash(req, res);
+    const ipHash = getClientIpHash(req);
     const currentUserId = await getAuthenticatedUserId(req);
     const rawCode = typeof req.body?.code === 'string' ? req.body.code.trim().toUpperCase() : '';
     if (!rawCode || rawCode.length < 4 || rawCode.length > 64) {
@@ -3078,7 +3240,21 @@ export function createTranslateRouter(): express.Router {
     if (row.assigned_user_id) {
       if (!currentUserId || !timingSafeEqualStr(row.assigned_user_id, currentUserId)) {
         res.status(403).json({
-          error: 'This daily Poop💩 (beta) key belongs to another account. Ask Miko for your own daily key!',
+          error: 'This daily Poop💩 (beta) key belongs to another account. Ask Miko for your own key!',
+        });
+        return;
+      }
+      // Enforce 24-hour rolling anti-laundering cooldown on free daily Poop keys across accounts/device/IP
+      const activeBlock = findActiveFreeCooldown({
+        userId: currentUserId,
+        deviceHash,
+        ipHash,
+        excludeCodeId: row.id,
+      });
+      if (activeBlock) {
+        const remSecs = Math.max(0, Math.floor((Date.parse(activeBlock.cooldown_until) - Date.now()) / 1000));
+        res.status(403).json({
+          error: `A free Poop💩 (beta) pass was already used recently on this account, device, or network. Please wait ${formatCooldownRemaining(remSecs)} before activating another free key.`,
         });
         return;
       }
@@ -3116,23 +3292,55 @@ export function createTranslateRouter(): express.Router {
 
     db.prepare(
       `UPDATE translate_access_codes
-       SET redeemed_by_device_hash = ?, redeemed_at = ?, expires_at = ?, updated_at = ?
+       SET redeemed_by_device_hash = ?, redeemed_by_user_id = ?, redeemed_ip_hash = ?,
+           redeemed_at = ?, expires_at = ?, updated_at = ?
        WHERE id = ?`
-    ).run(deviceHash, nowIso, expiresAtIso, nowIso, row.id);
+    ).run(deviceHash, currentUserId, ipHash, nowIso, expiresAtIso, nowIso, row.id);
+
+    if (row.assigned_user_id) {
+      const cooldownUntilIso = new Date(nowMs + FREE_POOP_COOLDOWN_MS).toISOString();
+      const targetUserId = row.assigned_user_id;
+      db.prepare(
+        `UPDATE translate_poop_daily_claims
+         SET redeemed_at = COALESCE(redeemed_at, ?),
+             cooldown_until = ?,
+             device_hash = COALESCE(device_hash, ?),
+             ip_hash = COALESCE(ip_hash, ?)
+         WHERE code_id = ?`
+      ).run(nowIso, cooldownUntilIso, deviceHash, ipHash, row.id);
+
+      recordFreeCooldownLedger({
+        userId: targetUserId,
+        deviceHash,
+        ipHash,
+        codeId: row.id,
+        actionType: 'redeemed',
+        cooldownUntilIso,
+        createdAtIso: nowIso,
+      });
+
+      void rememberFactDirect({
+        userId: targetUserId,
+        kind: 'event',
+        provenance: `poop-redeem:${row.id}`,
+        fact: `User activated and used their free Poop (beta) translation pass at ${nowIso}. Their next free pass cooldown lasts 24 hours until ${cooldownUntilIso}.`,
+      }).catch(() => {});
+    }
 
     const access = getDeviceActiveAccess(deviceHash);
     broadcastDeviceAccessEvent(deviceHash);
     res.json({ ok: true, access });
   });
 
-  // Daily free "Poop💩 (beta)" key status & issuance via Miko (1/day/user: 1h Basic, 2h Premium)
+  // Daily free "Poop💩 (beta)" key status & issuance via Miko (24h rolling cooldown, anti-laundering)
   router.get('/daily-poop-key', async (req, res) => {
     const userId = await getAuthenticatedUserId(req);
     if (!userId) {
       res.status(401).json({ error: 'Sign in required to view your daily Poop💩 (beta) key.' });
       return;
     }
-    res.json(getDailyPoopKeyStatus(userId));
+    const ctx = extractTranslateClientContext(req);
+    res.json(getDailyPoopKeyStatus(userId, ctx));
   });
 
   router.post(
@@ -3147,7 +3355,8 @@ export function createTranslateRouter(): express.Router {
         return;
       }
 
-      const result = claimOrGetDailyPoopKey(userId);
+      const ctx = extractTranslateClientContext(req, res);
+      const result = claimOrGetDailyPoopKey(userId, ctx);
       try {
         const companionMod = await import('./companion.ts');
         await companionMod.deliverDailyPoopKeyMessageToUser(userId, result);
@@ -3633,11 +3842,24 @@ function generateHumanReadableCode(prefix = 'ITR'): string {
   return `${prefix}-${pick(4)}-${pick(4)}`;
 }
 
+const FREE_POOP_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+
+export function formatCooldownRemaining(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
+  const hrs = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  if (hrs > 0 && mins > 0) return `${hrs}h ${mins}m`;
+  if (hrs > 0) return `${hrs}h`;
+  return `${Math.max(1, mins)}m`;
+}
+
 export interface DailyPoopKeyStatus {
   claimDay: string;
   claimedToday: boolean;
   claimedNow: boolean;
   alreadyClaimed: boolean;
+  alreadyUsed: boolean;
+  blockedByDeviceOrIp: boolean;
   code: string | null;
   codeId: string | null;
   tier: 'poop';
@@ -3649,17 +3871,9 @@ export interface DailyPoopKeyStatus {
   expiresAt: string | null;
   isExpired: boolean;
   remainingSeconds: number;
+  cooldownUntil: string | null;
+  cooldownRemainingSeconds: number;
   nextResetAt: string;
-}
-
-function getUtcDayBounds(nowMs = Date.now()): { claimDay: string; nextResetAt: string } {
-  const d = new Date(nowMs);
-  const claimDay = d.toISOString().slice(0, 10);
-  const nextDayStartMs = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 0, 0, 0, 0);
-  return {
-    claimDay,
-    nextResetAt: new Date(nextDayStartMs).toISOString(),
-  };
 }
 
 interface DailyPoopClaimRow {
@@ -3670,24 +3884,199 @@ interface DailyPoopClaimRow {
   code: string;
   duration_minutes: number;
   is_premium_at_claim: number;
+  device_hash?: string | null;
+  ip_hash?: string | null;
+  redeemed_at?: string | null;
+  cooldown_until?: string | null;
   created_at: string;
+}
+
+interface FreeCooldownLedgerRow {
+  id: string;
+  user_id: string;
+  device_hash: string | null;
+  ip_hash: string | null;
+  code_id: string;
+  action_type: 'claimed' | 'redeemed';
+  cooldown_until: string;
+  created_at: string;
+}
+
+function recordFreeCooldownLedger(params: {
+  userId: string;
+  deviceHash?: string | null;
+  ipHash?: string | null;
+  codeId: string;
+  actionType: 'claimed' | 'redeemed';
+  cooldownUntilIso: string;
+  createdAtIso?: string;
+}): void {
+  const createdAt = params.createdAtIso || new Date().toISOString();
+  db.prepare(
+    `INSERT INTO translate_free_cooldowns (
+      id, user_id, device_hash, ip_hash, code_id, action_type, cooldown_until, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    crypto.randomUUID(),
+    params.userId,
+    params.deviceHash || null,
+    params.ipHash || null,
+    params.codeId,
+    params.actionType,
+    params.cooldownUntilIso,
+    createdAt
+  );
+}
+
+function getProfileAntiLaunderHashes(userId: string): {
+  signupDeviceHash: string | null;
+  signupIpHash: string | null;
+} {
+  try {
+    const row = db
+      .prepare('SELECT signup_device_hash, signup_ip_hash FROM profiles WHERE id = ?')
+      .get(userId) as
+      | { signup_device_hash?: string | null; signup_ip_hash?: string | null }
+      | undefined;
+    return {
+      signupDeviceHash: row?.signup_device_hash || null,
+      signupIpHash: row?.signup_ip_hash || null,
+    };
+  } catch {
+    return { signupDeviceHash: null, signupIpHash: null };
+  }
+}
+
+function findActiveFreeCooldown(params: {
+  userId: string;
+  deviceHash?: string | null;
+  ipHash?: string | null;
+  excludeCodeId?: string | null;
+}): FreeCooldownLedgerRow | undefined {
+  const nowIso = new Date().toISOString();
+  const profileHashes = getProfileAntiLaunderHashes(params.userId);
+  const deviceCandidates = Array.from(
+    new Set([params.deviceHash, profileHashes.signupDeviceHash].filter((v): v is string => Boolean(v)))
+  );
+  const ipCandidates = Array.from(
+    new Set([params.ipHash, profileHashes.signupIpHash].filter((v): v is string => Boolean(v)))
+  );
+
+  const clauses: string[] = ['user_id = ?'];
+  const values: (string | number)[] = [params.userId];
+
+  for (const d of deviceCandidates) {
+    clauses.push('device_hash = ?');
+    values.push(d);
+  }
+  for (const ip of ipCandidates) {
+    clauses.push('ip_hash = ?');
+    values.push(ip);
+  }
+
+  const excludeSql = params.excludeCodeId ? ' AND code_id <> ?' : '';
+  if (params.excludeCodeId) {
+    values.push(params.excludeCodeId);
+  }
+  values.push(nowIso);
+
+  // Ordered by 'redeemed' first (strongest lock) and latest cooldown_until
+  const sql = `SELECT * FROM translate_free_cooldowns
+               WHERE (${clauses.join(' OR ')}) ${excludeSql} AND cooldown_until > ?
+               ORDER BY CASE WHEN action_type = 'redeemed' THEN 0 ELSE 1 END, cooldown_until DESC
+               LIMIT 1`;
+  // Wait: put nowIso before excludeCodeId? No! Parameter order must match SQL placeholders:
+  // clauses first, then excludeCodeId (if any), then nowIso. Matches `values` order above!
+  const hit = db.prepare(sql).get(...values) as unknown as FreeCooldownLedgerRow | undefined;
+  if (hit) return hit;
+
+  // Backward-compatible fallback against older daily claims created before translate_free_cooldowns existed
+  const cutoffIso = new Date(Date.now() - FREE_POOP_COOLDOWN_MS).toISOString();
+  const oldClaim = db
+    .prepare(
+      `SELECT * FROM translate_poop_daily_claims
+       WHERE user_id = ? AND (cooldown_until > ? OR created_at > ?)
+       ORDER BY created_at DESC LIMIT 1`
+    )
+    .get(params.userId, nowIso, cutoffIso) as unknown as DailyPoopClaimRow | undefined;
+
+  if (!oldClaim || (params.excludeCodeId && oldClaim.code_id === params.excludeCodeId)) {
+    return undefined;
+  }
+
+  const codeRow = db
+    .prepare('SELECT redeemed_at FROM translate_access_codes WHERE id = ?')
+    .get(oldClaim.code_id) as { redeemed_at?: string | null } | undefined;
+  const baseTs = Date.parse(oldClaim.redeemed_at || codeRow?.redeemed_at || oldClaim.created_at) || Date.now();
+  const derivedUntil = oldClaim.cooldown_until || new Date(baseTs + FREE_POOP_COOLDOWN_MS).toISOString();
+  if (Date.parse(derivedUntil) <= Date.now()) {
+    return undefined;
+  }
+
+  return {
+    id: oldClaim.id,
+    user_id: oldClaim.user_id,
+    device_hash: oldClaim.device_hash || null,
+    ip_hash: oldClaim.ip_hash || null,
+    code_id: oldClaim.code_id,
+    action_type: oldClaim.redeemed_at || codeRow?.redeemed_at ? 'redeemed' : 'claimed',
+    cooldown_until: derivedUntil,
+    created_at: oldClaim.created_at,
+  };
 }
 
 function hydrateDailyPoopClaimStatus(
   userId: string,
   claim: DailyPoopClaimRow | undefined,
-  flags: { claimedNow: boolean; alreadyClaimed: boolean }
+  flags: {
+    claimedNow: boolean;
+    alreadyClaimed: boolean;
+    blockedByDeviceOrIp?: boolean;
+    cooldownUntilOverride?: string | null;
+  }
 ): DailyPoopKeyStatus {
   const nowMs = Date.now();
-  const { claimDay, nextResetAt } = getUtcDayBounds(nowMs);
+  const claimDay = new Date(nowMs).toISOString().slice(0, 10);
   const currentPremium = isUserEffectivePremium(userId);
+  const blockedByDeviceOrIp = Boolean(flags.blockedByDeviceOrIp);
+
+  if (blockedByDeviceOrIp) {
+    const cdUntil = flags.cooldownUntilOverride || new Date(nowMs + FREE_POOP_COOLDOWN_MS).toISOString();
+    const cdMs = Date.parse(cdUntil);
+    const cdRem = Number.isFinite(cdMs) && cdMs > nowMs ? Math.max(0, Math.floor((cdMs - nowMs) / 1000)) : 0;
+    return {
+      claimDay,
+      claimedToday: true,
+      claimedNow: false,
+      alreadyClaimed: true,
+      alreadyUsed: true,
+      blockedByDeviceOrIp: true,
+      code: null,
+      codeId: null,
+      tier: 'poop',
+      tierLabel: TIER_PUBLIC_LABELS.poop,
+      durationMinutes: currentPremium ? 120 : 60,
+      isPremium: currentPremium,
+      redeemed: true,
+      redeemedAt: null,
+      expiresAt: null,
+      isExpired: true,
+      remainingSeconds: 0,
+      cooldownUntil: cdUntil,
+      cooldownRemainingSeconds: cdRem,
+      nextResetAt: cdUntil,
+    };
+  }
 
   if (!claim) {
+    const nextResetAt = new Date(nowMs + FREE_POOP_COOLDOWN_MS).toISOString();
     return {
       claimDay,
       claimedToday: false,
       claimedNow: false,
       alreadyClaimed: false,
+      alreadyUsed: false,
+      blockedByDeviceOrIp: false,
       code: null,
       codeId: null,
       tier: 'poop',
@@ -3699,6 +4088,8 @@ function hydrateDailyPoopClaimStatus(
       expiresAt: null,
       isExpired: false,
       remainingSeconds: 0,
+      cooldownUntil: null,
+      cooldownRemainingSeconds: 0,
       nextResetAt,
     };
   }
@@ -3707,6 +4098,7 @@ function hydrateDailyPoopClaimStatus(
     .prepare('SELECT * FROM translate_access_codes WHERE id = ?')
     .get(claim.code_id) as unknown as TranslateCodeRow | undefined;
 
+  const redeemed = Boolean(claim.redeemed_at || codeRow?.redeemed_at || codeRow?.redeemed_by_device_hash);
   const expMs = codeRow?.expires_at ? Date.parse(codeRow.expires_at) : null;
   const isExpired = Boolean(expMs && Number.isFinite(expMs) && expMs <= nowMs) || codeRow?.status === 'revoked';
   const remainingSeconds =
@@ -3714,55 +4106,120 @@ function hydrateDailyPoopClaimStatus(
       ? Math.max(0, Math.floor((expMs - nowMs) / 1000))
       : 0;
 
+  const baseCooldownMs = Date.parse(claim.redeemed_at || codeRow?.redeemed_at || claim.created_at) || nowMs;
+  const cooldownUntil =
+    flags.cooldownUntilOverride ||
+    claim.cooldown_until ||
+    new Date(baseCooldownMs + FREE_POOP_COOLDOWN_MS).toISOString();
+  const cdMs = Date.parse(cooldownUntil);
+  const cooldownRemainingSeconds =
+    Number.isFinite(cdMs) && cdMs > nowMs ? Math.max(0, Math.floor((cdMs - nowMs) / 1000)) : 0;
+
+  // NEVER expose/re-display the key once it has been redeemed/used or expired!
+  const alreadyUsed = redeemed || isExpired;
+  const visibleCode = !alreadyUsed ? codeRow?.code || claim.code : null;
+
   return {
     claimDay: claim.claim_day,
     claimedToday: true,
     claimedNow: flags.claimedNow,
     alreadyClaimed: flags.alreadyClaimed,
-    code: codeRow?.code || claim.code,
+    alreadyUsed,
+    blockedByDeviceOrIp: false,
+    code: visibleCode,
     codeId: claim.code_id,
     tier: 'poop',
     tierLabel: TIER_PUBLIC_LABELS.poop,
     durationMinutes: codeRow?.duration_minutes ?? claim.duration_minutes,
     isPremium: Boolean(claim.is_premium_at_claim) || currentPremium,
-    redeemed: Boolean(codeRow?.redeemed_at || codeRow?.redeemed_by_device_hash),
-    redeemedAt: codeRow?.redeemed_at || null,
+    redeemed,
+    redeemedAt: claim.redeemed_at || codeRow?.redeemed_at || null,
     expiresAt: codeRow?.expires_at || null,
     isExpired,
     remainingSeconds,
-    nextResetAt,
+    cooldownUntil,
+    cooldownRemainingSeconds,
+    nextResetAt: cooldownUntil,
   };
 }
 
-export function getDailyPoopKeyStatus(userId: string): DailyPoopKeyStatus {
-  const { claimDay } = getUtcDayBounds();
-  const claim = db
-    .prepare('SELECT * FROM translate_poop_daily_claims WHERE user_id = ? AND claim_day = ?')
-    .get(userId, claimDay) as unknown as DailyPoopClaimRow | undefined;
-  return hydrateDailyPoopClaimStatus(userId, claim, {
+export function getDailyPoopKeyStatus(
+  userId: string,
+  clientCtx?: TranslateClientContext
+): DailyPoopKeyStatus {
+  const activeCooldown = findActiveFreeCooldown({
+    userId,
+    deviceHash: clientCtx?.deviceHash,
+    ipHash: clientCtx?.ipHash,
+  });
+
+  if (activeCooldown && !timingSafeEqualStr(activeCooldown.user_id, userId)) {
+    return hydrateDailyPoopClaimStatus(userId, undefined, {
+      claimedNow: false,
+      alreadyClaimed: true,
+      blockedByDeviceOrIp: true,
+      cooldownUntilOverride: activeCooldown.cooldown_until,
+    });
+  }
+
+  if (activeCooldown) {
+    const claim = db
+      .prepare('SELECT * FROM translate_poop_daily_claims WHERE code_id = ? LIMIT 1')
+      .get(activeCooldown.code_id) as unknown as DailyPoopClaimRow | undefined;
+    if (claim) {
+      return hydrateDailyPoopClaimStatus(userId, claim, {
+        claimedNow: false,
+        alreadyClaimed: true,
+        cooldownUntilOverride: activeCooldown.cooldown_until,
+      });
+    }
+  }
+
+  return hydrateDailyPoopClaimStatus(userId, undefined, {
     claimedNow: false,
-    alreadyClaimed: Boolean(claim),
+    alreadyClaimed: false,
   });
 }
 
-export function claimOrGetDailyPoopKey(userId: string): DailyPoopKeyStatus {
+export function claimOrGetDailyPoopKey(
+  userId: string,
+  clientCtx?: TranslateClientContext
+): DailyPoopKeyStatus {
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
-  const { claimDay } = getUtcDayBounds(nowMs);
+  const claimDay = nowIso.slice(0, 10);
+  const cooldownUntilIso = new Date(nowMs + FREE_POOP_COOLDOWN_MS).toISOString();
   const isPremium = isUserEffectivePremium(userId);
   const durationMinutes = isPremium ? 120 : 60;
+  const profileHashes = getProfileAntiLaunderHashes(userId);
+  const effDeviceHash = clientCtx?.deviceHash || profileHashes.signupDeviceHash || null;
+  const effIpHash = clientCtx?.ipHash || profileHashes.signupIpHash || null;
 
   db.exec('BEGIN IMMEDIATE');
   try {
-    const existing = db
-      .prepare('SELECT * FROM translate_poop_daily_claims WHERE user_id = ? AND claim_day = ?')
-      .get(userId, claimDay) as unknown as DailyPoopClaimRow | undefined;
+    const activeCooldown = findActiveFreeCooldown({
+      userId,
+      deviceHash: clientCtx?.deviceHash,
+      ipHash: clientCtx?.ipHash,
+    });
 
-    if (existing) {
+    if (activeCooldown) {
       db.exec('COMMIT');
-      return hydrateDailyPoopClaimStatus(userId, existing, {
+      if (!timingSafeEqualStr(activeCooldown.user_id, userId)) {
+        return hydrateDailyPoopClaimStatus(userId, undefined, {
+          claimedNow: false,
+          alreadyClaimed: true,
+          blockedByDeviceOrIp: true,
+          cooldownUntilOverride: activeCooldown.cooldown_until,
+        });
+      }
+      const existingClaim = db
+        .prepare('SELECT * FROM translate_poop_daily_claims WHERE code_id = ? LIMIT 1')
+        .get(activeCooldown.code_id) as unknown as DailyPoopClaimRow | undefined;
+      return hydrateDailyPoopClaimStatus(userId, existingClaim, {
         claimedNow: false,
         alreadyClaimed: true,
+        cooldownUntilOverride: activeCooldown.cooldown_until,
       });
     }
 
@@ -3785,19 +4242,51 @@ export function claimOrGetDailyPoopKey(userId: string): DailyPoopKeyStatus {
 
     const claimId = crypto.randomUUID();
     db.prepare(
-      `INSERT INTO translate_poop_daily_claims (
-        id, user_id, claim_day, code_id, code, duration_minutes, is_premium_at_claim, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(claimId, userId, claimDay, codeId, codeStr, durationMinutes, isPremium ? 1 : 0, nowIso);
+      `INSERT OR REPLACE INTO translate_poop_daily_claims (
+        id, user_id, claim_day, code_id, code, duration_minutes, is_premium_at_claim,
+        device_hash, ip_hash, redeemed_at, cooldown_until, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`
+    ).run(
+      claimId,
+      userId,
+      claimDay,
+      codeId,
+      codeStr,
+      durationMinutes,
+      isPremium ? 1 : 0,
+      effDeviceHash,
+      effIpHash,
+      cooldownUntilIso,
+      nowIso
+    );
+
+    recordFreeCooldownLedger({
+      userId,
+      deviceHash: effDeviceHash,
+      ipHash: effIpHash,
+      codeId,
+      actionType: 'claimed',
+      cooldownUntilIso,
+      createdAtIso: nowIso,
+    });
 
     const createdClaim = db
       .prepare('SELECT * FROM translate_poop_daily_claims WHERE id = ?')
       .get(claimId) as unknown as DailyPoopClaimRow;
 
     db.exec('COMMIT');
+
+    void rememberFactDirect({
+      userId,
+      kind: 'event',
+      provenance: `poop-claim:${codeId}`,
+      fact: `User claimed their free daily Poop (beta) translation key (${isPremium ? '2 hours Premium' : '1 hour Basic'}) at ${nowIso}. Strictly 1 free key per 24-hour cooldown until ${cooldownUntilIso}.`,
+    }).catch(() => {});
+
     return hydrateDailyPoopClaimStatus(userId, createdClaim, {
       claimedNow: true,
       alreadyClaimed: false,
+      cooldownUntilOverride: cooldownUntilIso,
     });
   } catch (err) {
     try {
@@ -3805,14 +4294,27 @@ export function claimOrGetDailyPoopKey(userId: string): DailyPoopKeyStatus {
     } catch {
       // Ignore rollback failure
     }
-    // Race-safe fallback if UNIQUE(user_id, claim_day) triggered concurrently
-    const existing = db
-      .prepare('SELECT * FROM translate_poop_daily_claims WHERE user_id = ? AND claim_day = ?')
-      .get(userId, claimDay) as unknown as DailyPoopClaimRow | undefined;
-    if (existing) {
+    const activeCooldown = findActiveFreeCooldown({
+      userId,
+      deviceHash: clientCtx?.deviceHash,
+      ipHash: clientCtx?.ipHash,
+    });
+    if (activeCooldown) {
+      if (!timingSafeEqualStr(activeCooldown.user_id, userId)) {
+        return hydrateDailyPoopClaimStatus(userId, undefined, {
+          claimedNow: false,
+          alreadyClaimed: true,
+          blockedByDeviceOrIp: true,
+          cooldownUntilOverride: activeCooldown.cooldown_until,
+        });
+      }
+      const existing = db
+        .prepare('SELECT * FROM translate_poop_daily_claims WHERE code_id = ? LIMIT 1')
+        .get(activeCooldown.code_id) as unknown as DailyPoopClaimRow | undefined;
       return hydrateDailyPoopClaimStatus(userId, existing, {
         claimedNow: false,
         alreadyClaimed: true,
+        cooldownUntilOverride: activeCooldown.cooldown_until,
       });
     }
     throw err;

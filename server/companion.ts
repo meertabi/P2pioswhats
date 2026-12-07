@@ -15,8 +15,10 @@ import {
 } from './cloudSync.ts';
 import {
   claimOrGetDailyPoopKey,
+  formatCooldownRemaining,
   getDailyPoopKeyStatus,
   type DailyPoopKeyStatus,
+  type TranslateClientContext,
 } from './translate.ts';
 import { onlineUserIds, sendToUser } from './ws.ts';
 import { recallUserMemory, rememberFromTurn } from './gbrain.ts';
@@ -767,25 +769,32 @@ function formatDurationLabel(minutes: number): string {
 function formatDailyPoopKeyLine(status: DailyPoopKeyStatus, userTextHint = ''): string {
   const durationLabel = formatDurationLabel(status.durationMinutes);
   const tierTag = status.isPremium ? 'Premium' : 'Basic';
+  const cdLabel = formatCooldownRemaining(status.cooldownRemainingSeconds);
   const romanUrdu = /\b(?:tum|tu|aap|ap|mujhe|mujh|kya|kia|kesi|kaisi|key|chahiye|chaie|aaj|kal|nahi|karo|kero|batao|bhej|dedo|yaar)\b/i.test(
     userTextHint
   );
 
-  if (status.alreadyClaimed && status.isExpired) {
+  if (status.blockedByDeviceOrIp) {
     return romanUrdu
-      ? `Aaj ki tumhari Poop💩 (beta) key (\`${status.code}\`, ${durationLabel} ${tierTag}) pehle hi use/expire ho chuki hai 🥺 Har user ko rozana sirf 1 free key milti hai — kal phir nayi key maang lena! ♡`
-      : `Today's Poop💩 (beta) key (\`${status.code}\`, ${durationLabel} ${tierTag}) has already expired 🥺 Each user gets strictly 1 free key per day — ask me again tomorrow for a fresh one! ♡`;
+      ? `Is device ya network par ek free Poop💩 (beta) pass pehle hi use ho chuka hai 🥺 Har free pass ke baad 24 hours ka cooldown hota hai — nayi free key ke liye ${cdLabel} wait karo! ♡`
+      : `A free Poop💩 (beta) pass was already used on this device or network recently 🥺 Please wait ${cdLabel} for the 24-hour cooldown before requesting another free key! ♡`;
+  }
+
+  if (status.alreadyUsed || status.isExpired || !status.code) {
+    return romanUrdu
+      ? `Tumhari free Poop💩 (beta) key (${durationLabel} ${tierTag}) pehle hi activate/use ho chuki hai 🥺 Har free key use hone ke baad agle 24 hours tak nayi key nahi mil sakti (${cdLabel} baqi hain)! ♡`
+      : `Your free Poop💩 (beta) pass (${durationLabel} ${tierTag}) has already been used 🥺 After redeeming a free pass, there is a strict 24-hour cooldown (${cdLabel} remaining) before a new key can be issued! ♡`;
   }
 
   if (status.alreadyClaimed) {
     return romanUrdu
-      ? `Yeh rahi aaj ki tumhari Poop💩 (beta) key (${durationLabel} · ${tierTag}): \`${status.code}\` 🥳 Rozana sirf 1 key milti hai — Translate tab me paste karke unlock kar lo! ♡`
-      : `Here is your Poop💩 (beta) key for today (${durationLabel} · ${tierTag}): \`${status.code}\` 🥳 Strictly 1 free key per day — paste it in the Translate tab to unlock! ♡`;
+      ? `Tumhari unused Poop💩 (beta) key abhi active hai (${durationLabel} · ${tierTag}): \`${status.code}\` 🥳 Use karne ke baad 24 hours ka cooldown lag jayega — Translate tab me paste karke unlock kar lo! ♡`
+      : `Here is your still-unused Poop💩 (beta) key (${durationLabel} · ${tierTag}): \`${status.code}\` 🥳 Once activated, the next free key will unlock after 24 hours — paste it in the Translate tab! ♡`;
   }
 
   return romanUrdu
-    ? `Yeh lo jaan! Tumhari aaj ki Poop💩 (beta) translation key (${durationLabel} free · ${tierTag}): \`${status.code}\` ✨💩 Translate tab me jaakar unlock kar lo, kal phir 1 nayi key milegi ♡`
-    : `Here you go! Your daily Poop💩 (beta) translation key (${durationLabel} free · ${tierTag}): \`${status.code}\` ✨💩 Paste it in the Translate tab to unlock, and come back tomorrow for your next key ♡`;
+    ? `Yeh lo jaan! Tumhari free Poop💩 (beta) translation key (${durationLabel} free · ${tierTag}): \`${status.code}\` ✨💩 Translate tab me jaakar unlock kar lo. Use karne ke 24 hours baad agla free pass milega ♡`
+    : `Here you go! Your free Poop💩 (beta) translation key (${durationLabel} free · ${tierTag}): \`${status.code}\` ✨💩 Paste it in the Translate tab to unlock; after using it, your next free pass unlocks in 24 hours ♡`;
 }
 
 async function emitCompanionTextMessage(params: {
@@ -869,13 +878,15 @@ export async function deliverDailyPoopKeyMessageToUser(
   const convId = await ensureCompanionConversationForUser(userId);
   if (!convId) return;
 
+  const blockedOrUsed =
+    status.blockedByDeviceOrIp || status.alreadyUsed || status.isExpired || !status.code;
   const text = formatDailyPoopKeyLine(status);
   await emitCompanionTextMessage({
     conversationId: convId,
     userId,
     replyText: text,
-    emotion: status.isExpired ? 'sad' : 'excited',
-    bubbleLine: status.isExpired ? 'Come back tomorrow 🥺' : 'Poop💩 key ready! ✨',
+    emotion: blockedOrUsed ? 'sad' : 'excited',
+    bubbleLine: blockedOrUsed ? '24h cooldown active 🥺' : 'Poop💩 key ready! ✨',
   });
 }
 
@@ -886,6 +897,8 @@ export async function handleCompanionChatReply(params: {
   userCiphertext: string;
   userIv: string;
   senderPublicKey: crypto.JsonWebKey;
+  clientDeviceHash?: string | null;
+  clientIpHash?: string | null;
 }): Promise<void> {
   const { conversationId, userId, userCiphertext, userIv, senderPublicKey } = params;
   let typingPulse: ReturnType<typeof setInterval> | null = null;
@@ -988,10 +1001,19 @@ export async function handleCompanionChatReply(params: {
     }
 
     const explicitKeyRequest = isExplicitPoopKeyRequest(userText);
-    const currentPoopStatus = getDailyPoopKeyStatus(userId);
-    const quotaSummaryLine = currentPoopStatus.claimedToday
-      ? `ALREADY CLAIMED TODAY (${currentPoopStatus.claimDay}). Key: ${currentPoopStatus.code}, duration: ${formatDurationLabel(currentPoopStatus.durationMinutes)} (${currentPoopStatus.isPremium ? 'Premium' : 'Basic'}), status: ${currentPoopStatus.isExpired ? 'expired today' : currentPoopStatus.redeemed ? 'active/redeemed' : 'unused'}.`
-      : `NOT YET CLAIMED TODAY (${currentPoopStatus.claimDay}). Account tier: ${currentPoopStatus.isPremium ? 'Premium -> 2 hours free' : 'Basic -> 1 hour free'}.`;
+    const clientCtx: TranslateClientContext = {
+      deviceHash: params.clientDeviceHash ?? null,
+      ipHash: params.clientIpHash ?? null,
+    };
+    const currentPoopStatus = getDailyPoopKeyStatus(userId, clientCtx);
+    const cdLabel = formatCooldownRemaining(currentPoopStatus.cooldownRemainingSeconds);
+    const quotaSummaryLine = currentPoopStatus.blockedByDeviceOrIp
+      ? `BLOCKED BY 24-HOUR ANTI-ABUSE COOLDOWN on this device/network (${cdLabel} remaining until ${currentPoopStatus.cooldownUntil}). NO KEY AVAILABLE. MUST set "issueDailyPoopKey": false and explain the 24-hour cooldown gently.`
+      : currentPoopStatus.alreadyUsed || (currentPoopStatus.claimedToday && !currentPoopStatus.code)
+        ? `ALREADY USED / REDEEMED within the last 24 hours (${cdLabel} remaining until ${currentPoopStatus.cooldownUntil}). NO KEY AVAILABLE (never repeat used keys). MUST set "issueDailyPoopKey": false and ask them to wait for the 24-hour cooldown.`
+        : currentPoopStatus.claimedToday && currentPoopStatus.code
+          ? `STILL UNUSED PASS AVAILABLE (${formatDurationLabel(currentPoopStatus.durationMinutes)} ${currentPoopStatus.isPremium ? 'Premium' : 'Basic'}). Key: ${currentPoopStatus.code}. Once used, a 24h cooldown begins.`
+          : `ELIGIBLE FOR 1 FREE KEY: Account tier: ${currentPoopStatus.isPremium ? 'Premium -> 2 hours free' : 'Basic -> 1 hour free'} (strictly 1 free pass per 24 hours).`;
 
     const hour = new Date().getHours();
     const timeOfDay =
@@ -1006,11 +1028,11 @@ export async function handleCompanionChatReply(params: {
       ...(memory.promptBlock ? ['', memory.promptBlock] : []),
       '',
       'DAILY "Poop💩 (beta)" TRANSLATION KEY DUTY:',
-      '- You personally give each user their daily free "Poop💩 (beta)" EPUB translation access key (Basic users get 1 hour daily; Premium users get 2 hours daily; strictly 1 key per user per day).',
-      `- Today's key status for ${userName}: ${quotaSummaryLine}`,
-      '- If they ask for today\'s translation / Poop💩 (beta) key and have not claimed yet today, set "issueDailyPoopKey": true in your JSON and tell them warmly you are handing over their daily Poop💩 (beta) key (do NOT invent a fake key string; the system injects the real key).',
-      '- If they already claimed today, share ONLY their already-issued status honestly and remind them 1 free key is issued per day.',
-      '- CRITICAL MASKING RULE: Call the engine ONLY "Poop💩 (beta)". NEVER mention Kira, stealth-tinsel-alpha, Groq, API, or internal model names.',
+      '- You personally manage free "Poop💩 (beta)" EPUB translation passes (Basic users get 1 hour; Premium users get 2 hours; strictly 1 free pass per 24-hour rolling cooldown per user/device/network).',
+      `- Current key & cooldown status for ${userName}: ${quotaSummaryLine}`,
+      '- If eligible AND they ask for a translation / Poop💩 (beta) key, set "issueDailyPoopKey": true in your JSON and tell them warmly you are issuing their key (do NOT invent a fake key string; the system injects the real key).',
+      '- If BLOCKED, ALREADY USED, or in 24h cooldown (check both status above and LONG-TERM MEMORY), NEVER hand out or invent any key/code and ALWAYS set "issueDailyPoopKey": false.',
+      '- CRITICAL MASKING RULE: Call the engine ONLY "Poop💩 (beta)". NEVER mention Kira, stealth-tinsel-alpha, Groq, GBrain, API, or internal model names.',
       '',
       'Respond ONLY with a valid JSON object matching this exact schema:',
       '{',
@@ -1107,11 +1129,13 @@ export async function handleCompanionChatReply(params: {
     }
 
     if (!parsedReply && explicitKeyRequest) {
-      const issued = claimOrGetDailyPoopKey(userId);
+      const issued = claimOrGetDailyPoopKey(userId, clientCtx);
+      const blockedOrUsed =
+        issued.blockedByDeviceOrIp || issued.alreadyUsed || issued.isExpired || !issued.code;
       parsedReply = {
         reply: formatDailyPoopKeyLine(issued, userText),
-        emotion: issued.isExpired ? 'sad' : 'excited',
-        bubbleLine: issued.isExpired ? 'Tomorrow new key 🥺' : 'Poop💩 key ready! ✨',
+        emotion: blockedOrUsed ? 'sad' : 'excited',
+        bubbleLine: blockedOrUsed ? '24h cooldown active 🥺' : 'Poop💩 key ready! ✨',
         issueDailyPoopKey: false,
       };
     }
@@ -1128,18 +1152,26 @@ export async function handleCompanionChatReply(params: {
     let emotion = parsedReply.emotion;
     let bubbleLine = parsedReply.bubbleLine;
 
-    if ((explicitKeyRequest || parsedReply.issueDailyPoopKey) && (!replyText.includes('POOP-'))) {
-      const issued = claimOrGetDailyPoopKey(userId);
-      // Strip any hallucinated sample codes from LLM reply and append real server-issued code
+    const llmMentionedCode = /\b(?:POOP|ITR)-[A-Z0-9]{4}-[A-Z0-9]{4}\b/i.test(replyText);
+    if (explicitKeyRequest || parsedReply.issueDailyPoopKey || llmMentionedCode) {
+      const issued = claimOrGetDailyPoopKey(userId, clientCtx);
+      const blockedOrUsed =
+        issued.blockedByDeviceOrIp || issued.alreadyUsed || issued.isExpired || !issued.code;
+      // Strip any hallucinated or stale codes from LLM reply
       const cleanedLlm = replyText
         .replace(/\b(?:POOP|ITR)-[A-Z0-9]{4}-[A-Z0-9]{4}\b/gi, '')
         .replace(/\s{2,}/g, ' ')
         .trim();
       const keyBlock = formatDailyPoopKeyLine(issued, userText);
-      replyText = cleanedLlm ? `${cleanedLlm}\n\n${keyBlock}` : keyBlock;
-      emotion = issued.isExpired ? 'sad' : 'excited';
+      if (blockedOrUsed) {
+        // Never allow LLM text that pretends to grant a key when user is actually on 24h cooldown
+        replyText = keyBlock;
+      } else {
+        replyText = cleanedLlm ? `${cleanedLlm}\n\n${keyBlock}` : keyBlock;
+      }
+      emotion = blockedOrUsed ? 'sad' : 'excited';
       if (!bubbleLine) {
-        bubbleLine = issued.isExpired ? 'Come back tomorrow 🥺' : 'Poop💩 key ready! ✨';
+        bubbleLine = blockedOrUsed ? '24h cooldown active 🥺' : 'Poop💩 key ready! ✨';
       }
     }
 

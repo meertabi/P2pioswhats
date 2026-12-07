@@ -31,7 +31,7 @@ export function LiquidGlassDock({
 }: LiquidGlassDockProps) {
   const dockRef = useRef<HTMLDivElement | null>(null);
   const [scrubTab, setScrubTab] = useState<SidebarTabId | null>(null);
-  const pointerDownPosRef = useRef<{ x: number; moved: boolean } | null>(null);
+  const pointerDownPosRef = useRef<{ x: number; moved: boolean; pointerId: number } | null>(null);
 
   const visualActive = scrubTab || activeTab;
 
@@ -47,19 +47,23 @@ export function LiquidGlassDock({
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 && e.pointerType === 'mouse') return;
-    pointerDownPosRef.current = { x: e.clientX, moved: false };
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {
-      // Ignore pointer capture restriction
-    }
+    // Do NOT capture pointer on initial down — capturing on parent div retargets
+    // desktop mouse clicks away from child tab buttons and breaks tab switching.
+    pointerDownPosRef.current = { x: e.clientX, moved: false, pointerId: e.pointerId };
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const start = pointerDownPosRef.current;
-    if (!start) return;
-    if (Math.abs(e.clientX - start.x) > 10) {
+    if (!start || start.pointerId !== e.pointerId) return;
+    if (!start.moved && Math.abs(e.clientX - start.x) > 12) {
       start.moved = true;
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore pointer capture restriction
+      }
+    }
+    if (start.moved) {
       const hovered = resolveTabAtX(e.clientX);
       if (hovered && hovered !== scrubTab) {
         setScrubTab(hovered);
