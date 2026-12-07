@@ -19,6 +19,7 @@ import {
   type DailyPoopKeyStatus,
 } from './translate.ts';
 import { onlineUserIds, sendToUser } from './ws.ts';
+import { recallUserMemory, rememberFromTurn } from './gbrain.ts';
 
 export const COMPANION_USER_ID = 'companion-miko-001';
 export const COMPANION_USERNAME = 'miko';
@@ -996,8 +997,13 @@ export async function handleCompanionChatReply(params: {
     const timeOfDay =
       hour >= 5 && hour < 12 ? 'morning' : hour >= 12 && hour < 17 ? 'afternoon' : hour >= 17 && hour < 22 ? 'evening' : 'late night';
 
+    // P2P Buddy long-term memory (GBrain). Fail-open: an empty block means the
+    // brain is off/unreachable/empty and Miko behaves exactly as before.
+    const memory = await recallUserMemory({ userId, question: userText });
+
     const systemPrompt = [
       buildPersonaSystemInstruction(userName, timeOfDay),
+      ...(memory.promptBlock ? ['', memory.promptBlock] : []),
       '',
       'DAILY "Poop💩 (beta)" TRANSLATION KEY DUTY:',
       '- You personally give each user their daily free "Poop💩 (beta)" EPUB translation access key (Basic users get 1 hour daily; Premium users get 2 hours daily; strictly 1 key per user per day).',
@@ -1159,6 +1165,15 @@ export async function handleCompanionChatReply(params: {
       emotion,
       bubbleLine,
     });
+
+    // Fire-and-forget: distil one durable fact into the shared GBrain brain.
+    // Never awaited so a slow brain can never delay or break Miko's reply.
+    void rememberFromTurn({
+      userId,
+      userText,
+      assistantText: replyText,
+      conversationId,
+    }).catch(() => {});
   } catch (err) {
     if (typingPulse) {
       clearInterval(typingPulse);

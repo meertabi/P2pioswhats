@@ -144,6 +144,7 @@ import {
   generateBuddyReaction,
   handleCompanionChatReply,
 } from './companion.ts';
+import { getGbrainHealth } from './gbrain.ts';
 
 
 const uploadAvatarMemory = multer({
@@ -523,6 +524,15 @@ export function createApiRouter(): express.Router {
   // Public health & platform limits
   router.get('/health', (_req, res) => {
     res.json({ ok: true, service: 'p2p chats', timestamp: new Date().toISOString() });
+  });
+
+  // Miko memory (GBrain) status — no token, safe for the admin dashboard
+  router.get('/buddy/gbrain/status', async (_req, res) => {
+    try {
+      res.json(await getGbrainHealth());
+    } catch {
+      res.json({ configured: false, reachable: false, latencyMs: null });
+    }
   });
 
   router.get('/platform/public', (_req, res) => {
