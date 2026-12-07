@@ -24,6 +24,7 @@ import {
 } from './b2.ts';
 import { sendPushNotificationToUser } from './push.ts';
 import { rememberFactDirect } from './gbrain.ts';
+import { saveMessageToUserSelfChat } from './savedMessages.ts';
 import {
   buildSampleJapaneseNovelEpub,
   exportTranslatedEpub,
@@ -238,6 +239,71 @@ function verifyCloudDownloadToken(jobId: string, rawToken: string | undefined): 
     .update(`translate-dl:${jobId}:${expMs}`)
     .digest('base64url');
   return timingSafeEqualStr(sig, expectedSig);
+}
+
+function capturePublicOriginFromRequest(req: Request): void {
+  try {
+    let candidate = '';
+    const originHdr = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    if (originHdr && /^https?:\/\/[^/\s]+/i.test(originHdr)) {
+      candidate = originHdr.replace(/\/+$/, '');
+    } else {
+      const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+        .split(',')[0]
+        .trim();
+      if (rawHost) {
+        const rawProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
+          .split(',')[0]
+          .trim()
+          .toLowerCase();
+        const isLocal = rawHost.startsWith('localhost') || rawHost.startsWith('127.0.0.1');
+        const proto = rawProto === 'http' && isLocal ? 'http' : 'https';
+        candidate = `${proto}://${rawHost}`;
+      }
+    }
+    if (!candidate) return;
+    const isLocalCandidate = /^https?:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(candidate);
+    const existing = db
+      .prepare("SELECT value FROM platform_settings WHERE key = 'public_app_origin'")
+      .get() as { value?: string } | undefined;
+    const existingIsPublic =
+      Boolean(existing?.value) &&
+      !/^https?:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(String(existing?.value));
+    if (isLocalCandidate && existingIsPublic) return;
+
+    db.prepare(
+      `INSERT INTO platform_settings (key, value, updated_at)
+       VALUES ('public_app_origin', ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+    ).run(candidate, new Date().toISOString());
+  } catch {
+    // Non-fatal
+  }
+}
+
+export function getSavedPublicOrigin(): string {
+  const envOrigin = (process.env.APP_URL || process.env.PUBLIC_URL || '').trim().replace(/\/+$/, '');
+  if (envOrigin && /^https?:\/\//i.test(envOrigin)) {
+    return envOrigin;
+  }
+  const row = db
+    .prepare("SELECT value FROM platform_settings WHERE key = 'public_app_origin'")
+    .get() as { value?: string } | undefined;
+  return row?.value ? String(row.value).trim().replace(/\/+$/, '') : '';
+}
+
+export function formatSavedBookLinkMessage(params: {
+  downloadPath: string;
+  bookTitle: string;
+  origin?: string | null;
+}): string {
+  const cleanTitle = (params.bookTitle || 'Translated Book')
+    .replace(/\.epub$/i, '')
+    .replace(/[\r\n]+/g, ' ')
+    .trim();
+  const baseOrigin = (params.origin ?? getSavedPublicOrigin()).trim().replace(/\/+$/, '');
+  const fullUrl = baseOrigin ? `${baseOrigin}${params.downloadPath}` : params.downloadPath;
+  return `${fullUrl} (${cleanTitle || 'Translated Book'})`;
 }
 
 async function getAuthenticatedUserId(req: Request): Promise<string | null> {
@@ -2989,9 +3055,37 @@ async function runWithAutoResume(jobId: string): Promise<void> {
       phase: 'done',
       errorMessage: null,
     });
-    broadcastJobEvent(jobId, 'completed', serializeJobSummary(doneRow, checkpoint));
+    const serializedDone = serializeJobSummary(doneRow, checkpoint);
+    broadcastJobEvent(jobId, 'completed', serializedDone);
 
     if (ownerUserId) {
+      try {
+        const dlPath =
+          serializedDone.cloudBackup?.downloadUrl ||
+          `/api/translate/jobs/${jobId}/download?dl=${encodeURIComponent(
+            signCloudDownloadToken(jobId, Date.now() + policy.retentionDays * 86400_000)
+          )}`;
+        const bookName =
+          (latestRow?.title || row.title || '').trim() ||
+          (checkpoint.bookContext?.translatedTitle || '').trim() ||
+          latestRow?.file_name ||
+          row.file_name ||
+          'Translated Book';
+        const savedText = formatSavedBookLinkMessage({
+          downloadPath: dlPath,
+          bookTitle: bookName,
+        });
+        await saveMessageToUserSelfChat({
+          userId: ownerUserId,
+          text: savedText,
+        });
+      } catch (saveErr) {
+        console.warn(
+          `[translate-saved-msg] Auto-save warning for job ${jobId}:`,
+          saveErr instanceof Error ? saveErr.message : saveErr
+        );
+      }
+
       void sendPushNotificationToUser(ownerUserId, {
         type: 'message',
         title: 'AI Translation Ready',
@@ -3212,6 +3306,11 @@ async function createJobFromEpubBuffer(params: {
 
 export function createTranslateRouter(): express.Router {
   const router = express.Router();
+
+  router.use((req, _res, next) => {
+    capturePublicOriginFromRequest(req);
+    next();
+  });
 
   router.get('/session', (req, res) => {
     const deviceHash = getOrProvisionDeviceHash(req, res);
@@ -3575,9 +3674,10 @@ export function createTranslateRouter(): express.Router {
         ? body.mode
         : owned.row.mode;
 
+    const nextOwnerUserId = owned.row.owner_user_id || owned.userId || null;
     db.prepare(
-      'UPDATE translate_jobs SET source_language = ?, target_language = ?, mode = ?, updated_at = ? WHERE id = ?'
-    ).run(nextSource, nextTarget, nextMode, new Date().toISOString(), owned.row.id);
+      'UPDATE translate_jobs SET owner_user_id = ?, source_language = ?, target_language = ?, mode = ?, updated_at = ? WHERE id = ?'
+    ).run(nextOwnerUserId, nextSource, nextTarget, nextMode, new Date().toISOString(), owned.row.id);
 
     const updated = db.prepare('SELECT * FROM translate_jobs WHERE id = ?').get(owned.row.id) as unknown as TranslateJobRow;
     res.json({ job: serializeJobSummary(updated, readCheckpoint(owned.row.id)) });

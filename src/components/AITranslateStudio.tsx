@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  BookmarkCheck,
   BookOpen,
   Check,
   CheckCircle2,
@@ -11,27 +12,22 @@ import {
   Copy,
   Download,
   Eye,
-  FileText,
-  Image as ImageIcon,
   KeyRound,
   Languages,
   Link2,
   Loader2,
   Lock,
-  Moon,
   Pause,
   Play,
   RefreshCw,
   RotateCcw,
   Sparkles,
   Square,
-  Sun,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
 import { getAuthToken } from '../lib/api.ts';
-import { useTheme } from '../context/ThemeContext.tsx';
 import { useToast } from '../context/ToastContext.tsx';
 import { useBackHandler } from '../hooks/useBackHandler.ts';
 
@@ -198,7 +194,11 @@ function formatCloudExpiryDate(expiresAt: string | null): string {
   if (!expiresAt) return '';
   const ts = Date.parse(expiresAt);
   if (!Number.isFinite(ts)) return '';
-  return new Date(ts).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+  return new Date(ts).toLocaleDateString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  });
 }
 
 async function fetchJson<T>(url: string, options: RequestInit = {}): Promise<T> {
@@ -231,8 +231,11 @@ async function fetchJson<T>(url: string, options: RequestInit = {}): Promise<T> 
 
 const MAX_EPUB_SIZE = 50 * 1024 * 1024;
 
-export function AITranslateStudio() {
-  const { theme, toggleTheme } = useTheme();
+interface AITranslateStudioProps {
+  onScrollChange?: (scrolled: boolean) => void;
+}
+
+export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {}) {
   const { showToast } = useToast();
 
   // Access code & live timer state
@@ -268,7 +271,6 @@ export function AITranslateStudio() {
   // Chapter Reader modal
   const [readerOpen, setReaderOpen] = useState(false);
   const [readerLoading, setReaderLoading] = useState(false);
-
   useBackHandler('translate-reader', readerOpen, () => setReaderOpen(false));
   const [readerChapter, setReaderChapter] = useState<ChapterReaderData | null>(null);
 
@@ -342,7 +344,7 @@ export function AITranslateStudio() {
     return () => document.removeEventListener('visibilitychange', onVisible);
   }, []);
 
-  // Tick every second for crisp live timer countdown
+  // Tick every second for live countdown
   useEffect(() => {
     const id = window.setInterval(() => setTickNow(Date.now()), 1000);
     return () => window.clearInterval(id);
@@ -389,7 +391,7 @@ export function AITranslateStudio() {
     es.addEventListener('chapter_done', (e) => applyUpdate((e as MessageEvent).data));
     es.addEventListener('completed', (e) => {
       applyUpdate((e as MessageEvent).data);
-      showToast('EPUB translation completed and ready to download!', 'success');
+      showToast('EPUB ready! Link also saved to your Saved Messages.', 'success');
     });
     es.addEventListener('paused', (e) => applyUpdate((e as MessageEvent).data));
     es.addEventListener('cancelled', (e) => applyUpdate((e as MessageEvent).data));
@@ -421,7 +423,10 @@ export function AITranslateStudio() {
       setCodeInput('');
       setShowUnlockBox(false);
       void refreshDailyPoopStatus();
-      showToast(`Unlocked ${res.access.tierLabel || 'Pro'} Engine for ${formatTimer(res.access.remainingSeconds)}.`, 'success');
+      showToast(
+        `Unlocked ${res.access.tierLabel || 'Engine'} for ${formatTimer(res.access.remainingSeconds)}.`,
+        'success'
+      );
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to redeem access code.', 'error');
     } finally {
@@ -580,7 +585,7 @@ export function AITranslateStudio() {
       return;
     }
     if (!activeJob.mode) {
-      showToast('Select either Bilingual Translation or Only Translation mode first.', 'error');
+      showToast('Select either Bilingual or Only Translation mode first.', 'error');
       return;
     }
     setStarting(true);
@@ -648,7 +653,7 @@ export function AITranslateStudio() {
       await navigator.clipboard.writeText(fullUrl);
       setCopiedLinkJobId(job.id);
       window.setTimeout(() => setCopiedLinkJobId((prev) => (prev === job.id ? null : prev)), 2000);
-      showToast('Account download link copied to clipboard.', 'success');
+      showToast('Download link copied to clipboard.', 'success');
     } catch {
       showToast('Copy failed. Please click Download instead.', 'error');
     }
@@ -673,88 +678,85 @@ export function AITranslateStudio() {
   };
 
   const isTargetRtl = activeJob?.targetLanguage === 'Urdu';
+  const showUnlockPanel = !isEffectivelyUnlocked || showUnlockBox;
+
+  const renderEngineButton = () => (
+    <button
+      type="button"
+      onClick={() => setShowUnlockBox((v) => !v)}
+      className={`px-3.5 py-2 rounded-full text-xs font-semibold inline-flex items-center gap-2 whitespace-nowrap shrink-0 transition-transform active:scale-95 min-h-[38px] ${
+        isEffectivelyUnlocked
+          ? 'ios-glass-btn text-[#1DA855] dark:text-[#25D366]'
+          : 'bg-amber-500/15 border border-amber-500/30 text-amber-800 dark:text-amber-300'
+      }`}
+    >
+      {isEffectivelyUnlocked ? (
+        <>
+          <Sparkles className="w-3.5 h-3.5 shrink-0" />
+          <span>{access.tierLabel}</span>
+          <span className="font-mono tabular-nums text-slate-600 dark:text-zinc-300">
+            · {formatTimer(liveRemainingSeconds)}
+          </span>
+        </>
+      ) : (
+        <>
+          <Lock className="w-3.5 h-3.5 shrink-0" />
+          <span>{showUnlockBox ? 'Hide Key' : 'Unlock Engine'}</span>
+        </>
+      )}
+    </button>
+  );
 
   return (
-    <div className="flex-1 flex flex-col min-h-0 bg-[#F8FAFC] dark:bg-[#0B141A] text-slate-900 dark:text-slate-100 overflow-y-auto p2p-scroll">
-      {/* Studio Top Bar */}
-      <div className="sticky top-0 z-20 px-4 sm:px-6 py-3.5 bg-white/95 dark:bg-[#111B21]/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <div className="w-9 h-9 rounded-xl bg-[#00A884] text-white flex items-center justify-center shrink-0">
-            <BookOpen className="w-5 h-5" />
+    <div
+      onScroll={(e) => onScrollChange?.(e.currentTarget.scrollTop > 22)}
+      className="flex-1 flex flex-col min-h-0 bg-[#F2F2F7] dark:bg-black text-slate-900 dark:text-white overflow-y-auto p2p-scroll"
+    >
+      {/* Desktop Frosted iOS Liquid Glass Header */}
+      <header className="hidden md:flex ios-glass-bar sticky top-0 z-20 px-6 py-3.5 border-b border-black/[0.06] dark:border-white/[0.08] items-center justify-between gap-4 shrink-0">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="w-9 h-9 rounded-2xl bg-[#21C063]/14 text-[#1DA855] dark:text-[#25D366] flex items-center justify-center shrink-0">
+            <BookOpen className="w-[18px] h-[18px]" />
           </div>
           <div className="min-w-0">
-            <h1 className="text-base sm:text-lg font-display font-bold text-slate-900 dark:text-white truncate">
-              Immersion Translate
+            <h1 className="text-[17px] font-display font-bold tracking-tight text-slate-900 dark:text-white truncate">
+              Translate Studio
             </h1>
-            <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-              Literary EPUB Studio · Context-Aware · Background Cloud Delivery
+            <p className="text-xs text-slate-500 dark:text-zinc-400 truncate">
+              EPUB Book Translator · Saved automatically to Saved Messages
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0 flex-wrap">
-          {isEffectivelyUnlocked ? (
-            <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#00A884]/12 border border-[#00A884]/30 text-xs font-semibold text-[#008069] dark:text-emerald-300">
-              <Sparkles className="w-3.5 h-3.5 shrink-0" />
-              <span>Engine: {access.tierLabel}</span>
-              <span className="font-mono tabular-nums pl-1 border-l border-[#00A884]/30 flex items-center gap-1">
-                <Clock className="w-3 h-3" />
-                {formatTimer(liveRemainingSeconds)}
-              </span>
-            </div>
-          ) : (
-            <button
-              type="button"
-              onClick={() => setShowUnlockBox((v) => !v)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-500/15 border border-amber-500/30 text-amber-800 dark:text-amber-300 text-xs font-semibold whitespace-nowrap"
-            >
-              <Lock className="w-3.5 h-3.5" />
-              Locked · Enter Code
-            </button>
-          )}
-
-          {isEffectivelyUnlocked && (
-            <button
-              type="button"
-              onClick={() => setShowUnlockBox((v) => !v)}
-              title="Redeem new access code"
-              className="px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
-            >
-              Switch Code
-            </button>
-          )}
-
-          <button
-            type="button"
-            onClick={toggleTheme}
-            aria-label="Toggle theme"
-            title={theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
-            className="p-2 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
-          >
-            {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-          </button>
+        <div className="flex items-center gap-2.5 shrink-0">
+          {renderEngineButton()}
         </div>
-      </div>
+      </header>
 
-      <div className="max-w-5xl w-full mx-auto px-4 sm:px-6 py-5 space-y-6">
-        {/* Unlock Gate Banner / Redemption Form */}
-        {(!isEffectivelyUnlocked || showUnlockBox) && (
-          <div className="space-y-3">
-            <form
-              onSubmit={handleRedeemCode}
-              className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-slate-800 shadow-2xs space-y-3"
-            >
+      <div className="max-w-6xl w-full mx-auto px-4 sm:px-6 pt-1 md:pt-6 pb-28 md:pb-8 space-y-5">
+        {/* Mobile Large iOS Title Row (paired cleanly with ChatWorkspace top bar) */}
+        <div className="md:hidden px-0.5 pt-0.5 flex items-center justify-between gap-3">
+          <h1 className="text-[32px] leading-tight font-display font-bold tracking-tight text-slate-900 dark:text-white">
+            Translate
+          </h1>
+          {renderEngineButton()}
+        </div>
+
+        {/* Engine Access & Daily Free Key (iOS Grouped Surface) */}
+        {showUnlockPanel && (
+          <section className="rounded-2xl bg-white dark:bg-[#1C1C1E] border border-black/[0.05] dark:border-white/[0.08] divide-y divide-black/[0.06] dark:divide-white/[0.07] overflow-hidden">
+            <form onSubmit={handleRedeemCode} className="p-4 sm:p-5 space-y-3.5">
               <div className="flex items-start justify-between gap-3">
-                <div className="flex items-start gap-3">
-                  <div className="p-2 rounded-xl bg-[#00A884]/15 text-[#00A884] shrink-0 mt-0.5">
+                <div className="flex items-start gap-3 min-w-0">
+                  <div className="w-9 h-9 rounded-xl bg-[#21C063]/14 text-[#1DA855] dark:text-[#25D366] flex items-center justify-center shrink-0">
                     <KeyRound className="w-4 h-4" />
                   </div>
-                  <div>
-                    <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
-                      {isEffectivelyUnlocked ? 'Redeem Another Access Code' : 'Unlock AI Translation Engine'}
+                  <div className="min-w-0">
+                    <h2 className="text-[15px] font-display font-semibold text-slate-900 dark:text-white">
+                      {isEffectivelyUnlocked ? 'Switch Access Key' : 'Unlock Translation Engine'}
                     </h2>
-                    <p className="text-xs text-slate-500 dark:text-slate-400">
-                      Enter your single-use timed access code. Your unlocked Engine tier (Pro, Lite Pro, Lite Max, Spitze, Bunny, or Poop💩 (beta)) and live countdown stay bound strictly to this device.
+                    <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
+                      Enter a timed access key or claim your free Poop💩 (beta) pass below.
                     </p>
                   </div>
                 </div>
@@ -762,7 +764,8 @@ export function AITranslateStudio() {
                   <button
                     type="button"
                     onClick={() => setShowUnlockBox(false)}
-                    className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                    aria-label="Close key panel"
+                    className="w-8 h-8 rounded-full ios-glass-btn flex items-center justify-center text-slate-500 dark:text-zinc-300 shrink-0"
                   >
                     <X className="w-4 h-4" />
                   </button>
@@ -774,69 +777,69 @@ export function AITranslateStudio() {
                   type="text"
                   value={codeInput}
                   onChange={(e) => setCodeInput(e.target.value.toUpperCase())}
-                  placeholder="Enter code (e.g. ITR-XXXX-XXXX)"
-                  className="flex-1 px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#202C33] border border-slate-200 dark:border-slate-700 text-sm font-mono uppercase tracking-wider focus:outline-none focus:ring-2 focus:ring-[#00A884]"
+                  placeholder="Enter key (e.g. POOP-XXXX or ITR-XXXX)"
+                  className="flex-1 px-4 py-2.5 rounded-xl bg-black/[0.045] dark:bg-[#2C2C2E] border border-black/[0.06] dark:border-white/[0.08] text-sm font-mono uppercase tracking-wider text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-[#21C063] min-h-[44px]"
                 />
                 <button
                   type="submit"
                   disabled={redeeming || !codeInput.trim()}
-                  className="px-5 py-2.5 rounded-xl bg-[#00A884] hover:bg-[#008f70] disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 whitespace-nowrap min-h-[42px]"
+                  className="px-6 py-2.5 rounded-full bg-[#21C063] hover:bg-[#1bb059] disabled:opacity-50 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 whitespace-nowrap min-h-[44px] active:scale-97 transition-all"
                 >
                   {redeeming ? <Loader2 className="w-4 h-4 animate-spin" /> : <KeyRound className="w-4 h-4" />}
-                  {redeeming ? 'Verifying...' : 'Unlock Engine'}
+                  {redeeming ? 'Verifying...' : 'Unlock'}
                 </button>
               </div>
             </form>
 
             {/* Daily Free Key via Miko · Poop💩 (beta) */}
-            <div className="p-4 rounded-2xl bg-amber-500/8 dark:bg-amber-500/10 border border-amber-500/25 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3.5 bg-amber-500/[0.04] dark:bg-amber-500/[0.06]">
               <div className="space-y-1 min-w-0">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white">
-                    Daily Free Key · Poop💩 (beta)
+                <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                  <span className="text-[14px] font-display font-semibold text-slate-900 dark:text-white">
+                    Poop💩 (beta)
                   </span>
                   {dailyPoop && (
-                    <span className="px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-800 dark:text-amber-300 text-[11px] font-semibold whitespace-nowrap">
-                      {dailyPoop.isPremium ? 'Premium · 2 Hours Daily' : 'Basic · 1 Hour Daily'}
+                    <span className="text-slate-500 dark:text-zinc-400">
+                      · {dailyPoop.isPremium ? 'Premium 2h daily free' : 'Basic 1h daily free'}
                     </span>
                   )}
                 </div>
-                <p className="text-xs text-slate-600 dark:text-slate-300">
+                <p className="text-xs text-slate-600 dark:text-zinc-300 leading-relaxed">
                   {dailyPoopAuthRequired
-                    ? 'Sign in to ask Miko for 1 free Poop💩 (beta) key (1 hour Basic / 2 hours Premium · 24h cooldown after use).'
+                    ? 'Sign in to ask Miko for 1 free Poop💩 (beta) key every 24 hours.'
                     : dailyPoop?.blockedByDeviceOrIp
-                      ? `A free Poop💩 (beta) pass was already used on this device or network. Cooldown remaining: ${formatCooldownLabel(dailyPoop.cooldownRemainingSeconds)}.`
+                      ? `Already used on this device or network · Resets in ${formatCooldownLabel(dailyPoop.cooldownRemainingSeconds)}.`
                       : dailyPoop?.alreadyUsed || dailyPoop?.isExpired || (dailyPoop?.claimedToday && !dailyPoop.code)
-                        ? `Your free Poop💩 (beta) key has already been used. A fresh free key unlocks in ${formatCooldownLabel(dailyPoop?.cooldownRemainingSeconds)}.`
+                        ? `Free pass used · Next key unlocks in ${formatCooldownLabel(dailyPoop?.cooldownRemainingSeconds)}.`
                         : dailyPoop?.claimedToday && dailyPoop.code
-                          ? 'Your unused key is ready (also sent by Miko in chat). A 24-hour cooldown starts once activated.'
-                          : `Ask Miko for a free key (${dailyPoop?.isPremium ? '2 hours' : '1 hour'} · 1 key per 24h).`}
+                          ? 'Your unused key is ready (24h cooldown begins after activation).'
+                          : `Ask Miko for a free key (${dailyPoop?.isPremium ? '2 hours' : '1 hour'} · once per 24h).`}
                 </p>
               </div>
 
               {!dailyPoopAuthRequired && (
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
                   {dailyPoop?.blockedByDeviceOrIp || dailyPoop?.alreadyUsed || dailyPoop?.isExpired ? (
-                    <span className="px-3 py-2 rounded-xl bg-amber-500/15 border border-amber-500/30 text-xs font-semibold text-amber-800 dark:text-amber-300 inline-flex items-center gap-1.5 whitespace-nowrap">
+                    <span className="text-xs font-mono font-semibold text-amber-700 dark:text-amber-300 inline-flex items-center gap-1.5 px-1">
                       <Clock className="w-3.5 h-3.5" />
-                      Cooldown · {formatCooldownLabel(dailyPoop?.cooldownRemainingSeconds)}
+                      {formatCooldownLabel(dailyPoop?.cooldownRemainingSeconds)} cooldown
                     </span>
                   ) : dailyPoop?.claimedToday && dailyPoop.code ? (
                     <>
-                      <code className="px-2.5 py-1.5 rounded-xl bg-white dark:bg-[#111B21] border border-amber-500/30 text-xs font-mono font-bold tracking-wider text-slate-900 dark:text-white">
+                      <code className="px-3 py-1.5 rounded-xl bg-black/[0.05] dark:bg-[#2C2C2E] text-xs font-mono font-bold tracking-wider text-slate-900 dark:text-white">
                         {dailyPoop.code}
                       </code>
                       <button
                         type="button"
                         onClick={() => void handleCopyDailyPoopCode(dailyPoop.code!)}
-                        className="p-2 rounded-xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
+                        className="w-9 h-9 rounded-full ios-glass-btn flex items-center justify-center text-slate-700 dark:text-zinc-200"
                         title="Copy free key"
                         aria-label="Copy free Poop key"
                       >
                         {copiedDailyPoop ? (
-                          <Check className="w-3.5 h-3.5 text-[#00A884]" />
+                          <Check className="w-4 h-4 text-[#21C063]" />
                         ) : (
-                          <Copy className="w-3.5 h-3.5" />
+                          <Copy className="w-4 h-4" />
                         )}
                       </button>
                       {!dailyPoop.redeemed && (
@@ -844,9 +847,9 @@ export function AITranslateStudio() {
                           type="button"
                           disabled={redeeming}
                           onClick={() => void redeemCodeValue(dailyPoop.code!)}
-                          className="px-3.5 py-2 rounded-xl bg-[#00A884] hover:bg-[#008f70] disabled:opacity-50 text-white text-xs font-semibold whitespace-nowrap"
+                          className="px-4 py-2 rounded-full bg-[#21C063] hover:bg-[#1bb059] disabled:opacity-50 text-white text-xs font-semibold whitespace-nowrap min-h-[38px]"
                         >
-                          Activate Now
+                          Activate
                         </button>
                       )}
                     </>
@@ -855,7 +858,7 @@ export function AITranslateStudio() {
                       type="button"
                       disabled={claimingDailyPoop}
                       onClick={() => void handleAskMikoDailyPoopKey()}
-                      className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap min-h-[38px]"
+                      className="px-4 py-2 rounded-full bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap min-h-[40px] active:scale-97 transition-all"
                     >
                       {claimingDailyPoop ? (
                         <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -868,802 +871,736 @@ export function AITranslateStudio() {
                 </div>
               )}
             </div>
-          </div>
+          </section>
         )}
 
-        {/* EPUB Upload Dropzone & Sample Novel */}
-        <div
-          onDragOver={(e) => {
-            e.preventDefault();
-            setDragOver(true);
+        {/* Hidden EPUB Input */}
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept=".epub,application/epub+zip"
+          className="hidden"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            if (file) void handleUploadFile(file);
           }}
-          onDragLeave={() => setDragOver(false)}
-          onDrop={(e) => {
-            e.preventDefault();
-            setDragOver(false);
-            const dropped = e.dataTransfer.files?.[0];
-            if (dropped) void handleUploadFile(dropped);
-          }}
-          className={`p-5 sm:p-6 rounded-2xl border-2 border-dashed transition-colors bg-white dark:bg-[#111B21] ${
-            dragOver
-              ? 'border-[#00A884] bg-[#00A884]/5'
-              : 'border-slate-200 dark:border-slate-800'
-          }`}
-        >
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".epub,application/epub+zip"
-            className="hidden"
-            onChange={(e) => {
-              const file = e.target.files?.[0];
-              if (file) void handleUploadFile(file);
-            }}
-          />
+        />
 
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div className="flex items-start gap-3.5">
-              <div className="p-3 rounded-2xl bg-[#00A884]/12 text-[#00A884] shrink-0">
-                {uploading ? <Loader2 className="w-6 h-6 animate-spin" /> : <Upload className="w-6 h-6" />}
-              </div>
-              <div className="space-y-1">
-                <h2 className="text-sm sm:text-base font-display font-bold text-slate-900 dark:text-white">
-                  Upload EPUB Book
-                </h2>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Drag & drop an <span className="font-mono font-semibold">.epub</span> file here (max 50 MB). Covers, illustrations, CSS, fonts, spine order & TOC are preserved intact.
-                </p>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
-              <button
-                type="button"
-                disabled={uploading}
-                onClick={() => fileInputRef.current?.click()}
-                className="px-4 py-2.5 rounded-xl bg-[#00A884] hover:bg-[#008f70] disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-2 whitespace-nowrap min-h-[40px]"
-              >
-                <Upload className="w-3.5 h-3.5" />
-                {uploading ? 'Parsing EPUB...' : 'Select .epub'}
-              </button>
-
-              <button
-                type="button"
-                disabled={loadingSample}
-                onClick={() => void handleLoadSample()}
-                className="px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-2 whitespace-nowrap min-h-[40px]"
-              >
-                {loadingSample ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <BookOpen className="w-3.5 h-3.5 text-[#00A884]" />}
-                Load Sample Japanese Novel
-              </button>
-            </div>
-          </div>
-        </div>
-
-        {/* Active Book Workspace */}
-        {activeJob && (
-          <div className="space-y-5">
-            {/* Book Details & Asset Summary */}
-            <div className="p-5 rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row gap-5">
-              <div className="w-24 sm:w-28 aspect-[2/3] rounded-xl bg-slate-100 dark:bg-[#202C33] border border-slate-200 dark:border-slate-700 overflow-hidden flex items-center justify-center shrink-0 self-start">
-                {activeJob.hasCover && activeJob.coverUrl ? (
-                  <img
-                    src={activeJob.coverUrl}
-                    alt={`${activeJob.title} cover`}
-                    className="w-full h-full object-cover"
-                  />
-                ) : (
-                  <BookOpen className="w-8 h-8 text-slate-400" />
-                )}
-              </div>
-
-              <div className="flex-1 min-w-0 space-y-3">
-                <div className="flex flex-wrap items-start justify-between gap-2">
+        {/* Responsive 2-Column Studio Grid on Desktop / Clean Stack on Mobile */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+          {/* Primary Column: Upload + Active Book Workspace */}
+          <div className="lg:col-span-7 space-y-5 min-w-0">
+            {/* Upload EPUB Action Card */}
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragOver(true);
+              }}
+              onDragLeave={() => setDragOver(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setDragOver(false);
+                const dropped = e.dataTransfer.files?.[0];
+                if (dropped) void handleUploadFile(dropped);
+              }}
+              className={`p-4 sm:p-5 rounded-2xl bg-white dark:bg-[#1C1C1E] border transition-all ${
+                dragOver
+                  ? 'border-[#21C063] ring-2 ring-[#21C063]/30'
+                  : 'border-black/[0.05] dark:border-white/[0.08]'
+              }`}
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="flex items-center gap-3.5 min-w-0">
+                  <div className="w-11 h-11 rounded-2xl bg-[#21C063]/14 text-[#1DA855] dark:text-[#25D366] flex items-center justify-center shrink-0">
+                    {uploading ? <Loader2 className="w-5 h-5 animate-spin" /> : <Upload className="w-5 h-5" />}
+                  </div>
                   <div className="min-w-0">
-                    <h2 className="text-lg font-display font-bold text-slate-900 dark:text-white truncate">
-                      {activeJob.title}
+                    <h2 className="text-[15px] font-display font-bold text-slate-900 dark:text-white">
+                      Add EPUB Book
                     </h2>
-                    <p className="text-xs text-slate-500 dark:text-slate-400">
-                      {activeJob.author} · {activeJob.fileName} ({formatBytes(activeJob.fileSizeBytes)})
+                    <p className="text-xs text-slate-500 dark:text-zinc-400">
+                      Drop a <span className="font-mono">.epub</span> up to 50 MB · Keeps covers, art & formatting
                     </p>
                   </div>
-
-                  <span
-                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold uppercase tracking-wide whitespace-nowrap ${
-                      activeJob.status === 'completed'
-                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                        : activeJob.status === 'running'
-                          ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
-                          : activeJob.status === 'paused'
-                            ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                            : 'bg-slate-100 dark:bg-[#202C33] text-slate-600 dark:text-slate-300'
-                    }`}
-                  >
-                    {activeJob.status}
-                  </span>
                 </div>
 
-                {/* Package Stats */}
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-1">
-                  <div className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#202C33]/70">
-                    <p className="text-[11px] text-slate-500 dark:text-slate-400">Chapters</p>
-                    <p className="text-sm font-mono font-bold tabular-nums text-slate-900 dark:text-white">
-                      {activeJob.totalChapters} ({activeJob.totalParagraphs} blocks)
-                    </p>
-                  </div>
-                  <div className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#202C33]/70">
-                    <p className="text-[11px] text-slate-500 dark:text-slate-400">Detected Source</p>
-                    <p className="text-sm font-semibold text-slate-900 dark:text-white">
-                      {activeJob.detectedLanguage}
-                    </p>
-                  </div>
-                  <div className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#202C33]/70">
-                    <p className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1">
-                      <ImageIcon className="w-3 h-3" /> Images & Fonts
-                    </p>
-                    <p className="text-sm font-mono font-bold tabular-nums text-slate-900 dark:text-white">
-                      {activeJob.assetCounts.images} img · {activeJob.assetCounts.fonts} font
-                    </p>
-                  </div>
-                  <div className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#202C33]/70">
-                    <p className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1">
-                      <FileText className="w-3 h-3" /> Stylesheets
-                    </p>
-                    <p className="text-sm font-mono font-bold tabular-nums text-slate-900 dark:text-white">
-                      {activeJob.assetCounts.stylesheets} CSS · {activeJob.assetCounts.totalFiles} files
-                    </p>
-                  </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={uploading}
+                    onClick={() => fileInputRef.current?.click()}
+                    className="px-4 py-2 rounded-full bg-[#21C063] hover:bg-[#1bb059] disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap min-h-[40px] active:scale-97 transition-all"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    {uploading ? 'Parsing...' : 'Select .epub'}
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={loadingSample}
+                    onClick={() => void handleLoadSample()}
+                    className="px-4 py-2 rounded-full ios-glass-btn text-xs font-semibold text-slate-800 dark:text-white inline-flex items-center gap-1.5 whitespace-nowrap min-h-[40px] active:scale-97 transition-all"
+                  >
+                    {loadingSample ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <BookOpen className="w-3.5 h-3.5 text-[#21C063]" />
+                    )}
+                    Sample Book
+                  </button>
                 </div>
               </div>
             </div>
 
-            {/* Language & Translation Mode Configuration */}
-            <div className="p-5 rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-slate-800 space-y-5">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div className="space-y-1.5">
-                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300">
-                    Source Language
-                  </label>
-                  <select
-                    disabled={activeJob.status === 'running'}
-                    value={activeJob.sourceLanguage || 'auto'}
-                    onChange={(e) => void handleUpdateJobSettings({ sourceLanguage: e.target.value })}
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#202C33] border border-slate-200 dark:border-slate-700 text-sm focus:outline-none focus:ring-2 focus:ring-[#00A884] disabled:opacity-60"
-                  >
-                    <option value="auto">Auto-Detect ({activeJob.detectedLanguage})</option>
-                    {SUPPORTED_LANGUAGES.map((lang) => (
-                      <option key={lang} value={lang}>
-                        {lang}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+            {/* Active Book Workspace Card (Single Grouped Surface with Hairline Dividers) */}
+            {activeJob && (
+              <div className="rounded-2xl bg-white dark:bg-[#1C1C1E] border border-black/[0.05] dark:border-white/[0.08] divide-y divide-black/[0.06] dark:divide-white/[0.07] overflow-hidden">
+                {/* Book Header & Inline Metadata */}
+                <div className="p-4 sm:p-5 flex items-start gap-4">
+                  <div className="w-20 sm:w-24 aspect-[2/3] rounded-xl bg-black/[0.04] dark:bg-[#2C2C2E] overflow-hidden flex items-center justify-center shrink-0">
+                    {activeJob.hasCover && activeJob.coverUrl ? (
+                      <img
+                        src={activeJob.coverUrl}
+                        alt={`${activeJob.title} cover`}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <BookOpen className="w-7 h-7 text-slate-400 dark:text-zinc-500" />
+                    )}
+                  </div>
 
-                <div className="space-y-1.5">
-                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
-                    <Languages className="w-3.5 h-3.5 text-[#00A884]" />
-                    Target Language {isTargetRtl ? '(RTL)' : ''}
-                  </label>
-                  <select
-                    disabled={activeJob.status === 'running'}
-                    value={activeJob.targetLanguage}
-                    onChange={(e) =>
-                      void handleUpdateJobSettings({ targetLanguage: e.target.value as SupportedLanguage })
-                    }
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#202C33] border border-slate-200 dark:border-slate-700 text-sm focus:outline-none focus:ring-2 focus:ring-[#00A884] disabled:opacity-60"
-                  >
-                    {SUPPORTED_LANGUAGES.map((lang) => (
-                      <option key={lang} value={lang}>
-                        {lang}{' '}
-                        {lang === 'German'
-                          ? '(Default)'
-                          : lang === 'Urdu'
-                            ? '(RTL)'
-                            : lang === 'Chinese'
-                              ? '(Simplified zh-CN)'
-                              : ''}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              {/* Two Required Mode Cards with Neutral Non-Region-Specific Preview Examples */}
-              <div className="space-y-2">
-                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300">
-                  Select Translation Mode (Required Before Starting)
-                </label>
-
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-                  <button
-                    type="button"
-                    disabled={activeJob.status === 'running'}
-                    onClick={() => void handleUpdateJobSettings({ mode: 'bilingual' })}
-                    className={`text-left p-4 rounded-2xl border-2 transition-all space-y-2.5 disabled:opacity-70 ${
-                      activeJob.mode === 'bilingual'
-                        ? 'border-[#00A884] bg-[#00A884]/8'
-                        : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-sm font-bold text-slate-900 dark:text-white">
-                        Mode A: Bilingual Translation
+                  <div className="flex-1 min-w-0 space-y-2">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <h2 className="text-base sm:text-lg font-display font-bold text-slate-900 dark:text-white truncate">
+                          {activeJob.title}
+                        </h2>
+                        <p className="text-xs text-slate-500 dark:text-zinc-400 truncate mt-0.5">
+                          {activeJob.author} · {formatBytes(activeJob.fileSizeBytes)}
+                        </p>
+                      </div>
+                      <span
+                        className={`text-xs font-semibold capitalize shrink-0 ${
+                          activeJob.status === 'completed'
+                            ? 'text-[#1DA855] dark:text-[#25D366]'
+                            : activeJob.status === 'running'
+                              ? 'text-sky-600 dark:text-sky-400'
+                              : activeJob.status === 'paused'
+                                ? 'text-amber-600 dark:text-amber-400'
+                                : 'text-slate-500 dark:text-zinc-400'
+                        }`}
+                      >
+                        {activeJob.status}
                       </span>
-                      {activeJob.mode === 'bilingual' && (
-                        <CheckCircle2 className="w-4 h-4 text-[#00A884] shrink-0" />
-                      )}
                     </div>
-                    <p className="text-xs text-slate-500 dark:text-slate-400">
-                      Keeps every original paragraph intact and inserts its aligned translation directly underneath.
-                    </p>
-                    <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-[#0B141A] border border-slate-200/80 dark:border-slate-800 space-y-1 text-xs">
-                      <p className="text-slate-700 dark:text-slate-300">
-                        The lantern glowed softly beside the quiet harbor.
-                      </p>
-                      <p className="text-[#008069] dark:text-emerald-300 font-medium border-l-2 border-[#00A884] pl-2">
-                        Die Laterne leuchtete sanft neben dem ruhigen Hafen.
-                      </p>
-                    </div>
-                  </button>
 
-                  <button
-                    type="button"
-                    disabled={activeJob.status === 'running'}
-                    onClick={() => void handleUpdateJobSettings({ mode: 'only' })}
-                    className={`text-left p-4 rounded-2xl border-2 transition-all space-y-2.5 disabled:opacity-70 ${
-                      activeJob.mode === 'only'
-                        ? 'border-[#00A884] bg-[#00A884]/8'
-                        : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-sm font-bold text-slate-900 dark:text-white">
-                        Mode B: Only Translation
+                    {/* Clean Unboxed Metadata Strip */}
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600 dark:text-zinc-300 pt-1">
+                      <span className="font-mono tabular-nums">
+                        {activeJob.totalChapters} chapters · {activeJob.totalParagraphs} blocks
                       </span>
-                      {activeJob.mode === 'only' && (
-                        <CheckCircle2 className="w-4 h-4 text-[#00A884] shrink-0" />
-                      )}
+                      <span className="text-slate-300 dark:text-zinc-600" aria-hidden="true">·</span>
+                      <span>Source: {activeJob.detectedLanguage}</span>
+                      <span className="text-slate-300 dark:text-zinc-600" aria-hidden="true">·</span>
+                      <span className="font-mono tabular-nums">
+                        {activeJob.assetCounts.images} images · {activeJob.assetCounts.fonts} fonts
+                      </span>
                     </div>
-                    <p className="text-xs text-slate-500 dark:text-slate-400">
-                      Replaces source reading text with fluent target prose while keeping all illustrations, styles, and chapter structure intact.
-                    </p>
-                    <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-[#0B141A] border border-slate-200/80 dark:border-slate-800 text-xs">
-                      <p className="text-slate-800 dark:text-slate-100 font-medium leading-relaxed">
-                        Die Laterne leuchtete sanft neben dem ruhigen Hafen.
-                      </p>
-                    </div>
-                  </button>
-                </div>
-              </div>
-
-              {/* Action Controls */}
-              <div className="flex flex-wrap items-center justify-between gap-3 pt-1 border-t border-slate-100 dark:border-slate-800">
-                <div className="text-xs text-slate-500 dark:text-slate-400">
-                  {activeJob.engineTierLabel ? (
-                    <span>
-                      Engine Tier: <strong className="text-slate-800 dark:text-slate-200">{activeJob.engineTierLabel}</strong>
-                    </span>
-                  ) : isEffectivelyUnlocked ? (
-                    <span>
-                      Ready with <strong className="text-[#00A884]">{access.tierLabel}</strong> Engine
-                    </span>
-                  ) : (
-                    <span>Unlock with an access code to start translation</span>
-                  )}
+                  </div>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2">
-                  {activeJob.status === 'running' ? (
-                    <>
+                {/* Language & Mode Configuration */}
+                <div className="p-4 sm:p-5 space-y-4">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                    <div className="space-y-1.5">
+                      <label className="block text-xs font-medium text-slate-500 dark:text-zinc-400">
+                        Source Language
+                      </label>
+                      <select
+                        disabled={activeJob.status === 'running'}
+                        value={activeJob.sourceLanguage || 'auto'}
+                        onChange={(e) => void handleUpdateJobSettings({ sourceLanguage: e.target.value })}
+                        className="w-full px-3.5 py-2.5 rounded-xl bg-black/[0.045] dark:bg-[#2C2C2E] border border-black/[0.06] dark:border-white/[0.08] text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#21C063] disabled:opacity-60 min-h-[44px]"
+                      >
+                        <option value="auto">Auto ({activeJob.detectedLanguage})</option>
+                        {SUPPORTED_LANGUAGES.map((lang) => (
+                          <option key={lang} value={lang}>
+                            {lang}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label className="block text-xs font-medium text-slate-500 dark:text-zinc-400 flex items-center gap-1.5">
+                        <Languages className="w-3.5 h-3.5 text-[#21C063]" />
+                        Target Language {isTargetRtl ? '· RTL' : ''}
+                      </label>
+                      <select
+                        disabled={activeJob.status === 'running'}
+                        value={activeJob.targetLanguage}
+                        onChange={(e) =>
+                          void handleUpdateJobSettings({ targetLanguage: e.target.value as SupportedLanguage })
+                        }
+                        className="w-full px-3.5 py-2.5 rounded-xl bg-black/[0.045] dark:bg-[#2C2C2E] border border-black/[0.06] dark:border-white/[0.08] text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#21C063] disabled:opacity-60 min-h-[44px]"
+                      >
+                        {SUPPORTED_LANGUAGES.map((lang) => (
+                          <option key={lang} value={lang}>
+                            {lang}
+                            {lang === 'German'
+                              ? ' (Default)'
+                              : lang === 'Urdu'
+                                ? ' (RTL)'
+                                : lang === 'Chinese'
+                                  ? ' (Simplified)'
+                                  : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  {/* Segmented / Clean Mode Selector */}
+                  <div className="space-y-2">
+                    <span className="block text-xs font-medium text-slate-500 dark:text-zinc-400">
+                      Reading Layout
+                    </span>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <button
                         type="button"
-                        onClick={() => void handlePause()}
-                        className="px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
+                        disabled={activeJob.status === 'running'}
+                        onClick={() => void handleUpdateJobSettings({ mode: 'bilingual' })}
+                        className={`text-left p-3.5 rounded-2xl border transition-all space-y-1.5 disabled:opacity-70 ${
+                          activeJob.mode === 'bilingual'
+                            ? 'border-[#21C063] bg-[#21C063]/[0.08] ring-1 ring-[#21C063]/30'
+                            : 'border-black/[0.07] dark:border-white/[0.09] bg-black/[0.02] dark:bg-white/[0.03] hover:bg-black/[0.04] dark:hover:bg-white/[0.05]'
+                        }`}
                       >
-                        <Pause className="w-3.5 h-3.5" />
-                        Pause
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-sm font-semibold text-slate-900 dark:text-white">
+                            Bilingual Mode
+                          </span>
+                          {activeJob.mode === 'bilingual' && (
+                            <CheckCircle2 className="w-4 h-4 text-[#21C063] shrink-0" />
+                          )}
+                        </div>
+                        <p className="text-xs text-slate-500 dark:text-zinc-400 leading-snug">
+                          Original paragraph with translation right beneath it.
+                        </p>
+                        <div className="pt-1.5 text-[11px] space-y-0.5 text-slate-600 dark:text-zinc-300">
+                          <p className="truncate opacity-80">The lantern glowed beside the harbor.</p>
+                          <p className="truncate font-medium text-[#1DA855] dark:text-[#25D366]">
+                            Die Laterne leuchtete neben dem Hafen.
+                          </p>
+                        </div>
                       </button>
+
                       <button
                         type="button"
-                        onClick={() => void handleCancel()}
-                        className="px-4 py-2.5 rounded-xl border border-red-200 dark:border-red-900 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
+                        disabled={activeJob.status === 'running'}
+                        onClick={() => void handleUpdateJobSettings({ mode: 'only' })}
+                        className={`text-left p-3.5 rounded-2xl border transition-all space-y-1.5 disabled:opacity-70 ${
+                          activeJob.mode === 'only'
+                            ? 'border-[#21C063] bg-[#21C063]/[0.08] ring-1 ring-[#21C063]/30'
+                            : 'border-black/[0.07] dark:border-white/[0.09] bg-black/[0.02] dark:bg-white/[0.03] hover:bg-black/[0.04] dark:hover:bg-white/[0.05]'
+                        }`}
                       >
-                        <Square className="w-3.5 h-3.5" />
-                        Stop
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-sm font-semibold text-slate-900 dark:text-white">
+                            Only Translation
+                          </span>
+                          {activeJob.mode === 'only' && (
+                            <CheckCircle2 className="w-4 h-4 text-[#21C063] shrink-0" />
+                          )}
+                        </div>
+                        <p className="text-xs text-slate-500 dark:text-zinc-400 leading-snug">
+                          Replaces source text cleanly while keeping all art & layout.
+                        </p>
+                        <div className="pt-1.5 text-[11px]">
+                          <p className="truncate font-medium text-slate-800 dark:text-zinc-200">
+                            Die Laterne leuchtete neben dem Hafen.
+                          </p>
+                        </div>
                       </button>
-                    </>
-                  ) : activeJob.status !== 'completed' ? (
+                    </div>
+                  </div>
+                </div>
+
+                {/* Live Progress & Delivery Row */}
+                {(activeJob.status === 'running' ||
+                  activeJob.status === 'completed' ||
+                  activeJob.completedParagraphs > 0 ||
+                  activeJob.errorMessage) && (
+                  <div className="p-4 sm:p-5 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        {activeJob.status === 'running' ? (
+                          <Loader2 className="w-4 h-4 text-[#21C063] animate-spin shrink-0" />
+                        ) : activeJob.status === 'completed' ? (
+                          <CheckCircle2 className="w-4 h-4 text-[#21C063] shrink-0" />
+                        ) : (
+                          <Clock className="w-4 h-4 text-amber-500 shrink-0" />
+                        )}
+                        <span className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-white truncate">
+                          {activeJob.phase === 'context'
+                            ? 'Analyzing characters & glossary...'
+                            : activeJob.phase === 'packaging'
+                              ? 'Packaging EPUB archive...'
+                              : activeJob.phase === 'uploading_cloud'
+                                ? 'Saving cloud download...'
+                                : activeJob.status === 'completed'
+                                  ? 'Translation Completed'
+                                  : activeJob.status === 'paused'
+                                    ? 'Paused at checkpoint'
+                                    : 'Translating chapters...'}
+                        </span>
+                      </div>
+                      <span className="text-xs font-mono font-semibold tabular-nums text-[#1DA855] dark:text-[#25D366] shrink-0">
+                        {activeJob.progressPercent}% ({activeJob.completedParagraphs}/{activeJob.totalParagraphs})
+                      </span>
+                    </div>
+
+                    <div className="h-2 w-full rounded-full bg-black/[0.06] dark:bg-white/[0.08] overflow-hidden">
+                      <div
+                        className="h-full rounded-full bg-[#21C063] transition-all duration-300"
+                        style={{ width: `${activeJob.progressPercent}%` }}
+                      />
+                    </div>
+
+                    {activeJob.status === 'running' && (
+                      <p className="text-xs text-slate-500 dark:text-zinc-400 flex items-start gap-2">
+                        <Cloud className="w-4 h-4 text-[#21C063] shrink-0 mt-0.5" />
+                        <span>
+                          Runs in the background even if you close the app. When done, your book link will auto-save into Saved Messages.
+                        </span>
+                      </p>
+                    )}
+
+                    {activeJob.status === 'completed' && activeJob.cloudBackup && (
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pt-1 text-xs">
+                        <div className="flex items-start gap-2 min-w-0 text-slate-600 dark:text-zinc-300">
+                          <BookmarkCheck
+                            className={`w-4 h-4 shrink-0 mt-0.5 ${
+                              activeJob.cloudBackup.expired ? 'text-red-500' : 'text-[#21C063]'
+                            }`}
+                          />
+                          <div className="min-w-0">
+                            <p className="font-semibold text-slate-900 dark:text-white">
+                              {activeJob.cloudBackup.expired
+                                ? 'Download link expired'
+                                : 'Saved to Saved Messages & Account Cloud'}
+                            </p>
+                            <p className="text-[11px] text-slate-500 dark:text-zinc-400">
+                              {activeJob.cloudBackup.expired
+                                ? 'Cloud retention ended.'
+                                : activeJob.cloudBackup.retentionDays
+                                  ? `${
+                                      activeJob.cloudBackup.accountTier === 'premium' ? '30d Premium' : '7d Basic'
+                                    }${
+                                      activeJob.cloudBackup.expiresAt
+                                        ? ` · Expires ${formatCloudExpiryDate(activeJob.cloudBackup.expiresAt)}`
+                                        : ''
+                                    }`
+                                  : 'Ready to download anytime.'}
+                            </p>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {activeJob.errorMessage && (
+                      <div className="p-3 rounded-xl bg-amber-500/10 text-xs text-amber-800 dark:text-amber-300 flex items-start gap-2">
+                        <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                        <span>{activeJob.errorMessage}</span>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Action Footer Row */}
+                <div className="p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3 bg-black/[0.015] dark:bg-white/[0.02]">
+                  <span className="text-xs text-slate-500 dark:text-zinc-400">
+                    {activeJob.engineTierLabel ? (
+                      <>
+                        Engine: <strong className="text-slate-800 dark:text-zinc-200">{activeJob.engineTierLabel}</strong>
+                      </>
+                    ) : isEffectivelyUnlocked ? (
+                      <>
+                        Ready with <strong className="text-[#1DA855] dark:text-[#25D366]">{access.tierLabel}</strong>
+                      </>
+                    ) : (
+                      'Unlock an access key to begin'
+                    )}
+                  </span>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {activeJob.status === 'running' ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => void handlePause()}
+                          className="px-4 py-2 rounded-full bg-amber-500 hover:bg-amber-600 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap min-h-[40px]"
+                        >
+                          <Pause className="w-3.5 h-3.5" />
+                          Pause
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleCancel()}
+                          className="px-4 py-2 rounded-full ios-glass-btn text-[#FF3B30] dark:text-[#FF453A] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap min-h-[40px]"
+                        >
+                          <Square className="w-3.5 h-3.5" />
+                          Stop
+                        </button>
+                      </>
+                    ) : activeJob.status !== 'completed' ? (
+                      <button
+                        type="button"
+                        disabled={starting || !activeJob.mode}
+                        onClick={() => void handleStartOrResume()}
+                        className="px-5 py-2.5 rounded-full bg-[#21C063] hover:bg-[#1bb059] disabled:opacity-50 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-2 whitespace-nowrap min-h-[42px] active:scale-97 transition-all"
+                      >
+                        {starting ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : activeJob.completedParagraphs > 0 ? (
+                          <RotateCcw className="w-4 h-4" />
+                        ) : (
+                          <Play className="w-4 h-4" />
+                        )}
+                        {activeJob.completedParagraphs > 0 ? 'Resume' : 'Start Translation'}
+                      </button>
+                    ) : null}
+
+                    {activeJob.status === 'completed' && !activeJob.cloudBackup?.expired && (
+                      <>
+                        <a
+                          href={activeJob.cloudBackup?.downloadUrl || `/api/translate/jobs/${activeJob.id}/download`}
+                          download
+                          className="px-5 py-2.5 rounded-full bg-[#21C063] hover:bg-[#1bb059] text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-2 whitespace-nowrap min-h-[42px] active:scale-97 transition-all"
+                        >
+                          <Download className="w-4 h-4" />
+                          Download .epub
+                        </a>
+                        {activeJob.cloudBackup?.downloadUrl && (
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyDownloadLink(activeJob)}
+                            className="px-4 py-2.5 rounded-full ios-glass-btn text-xs font-semibold text-slate-800 dark:text-white inline-flex items-center gap-1.5 whitespace-nowrap min-h-[42px]"
+                          >
+                            {copiedLinkJobId === activeJob.id ? (
+                              <Check className="w-3.5 h-3.5 text-[#21C063]" />
+                            ) : (
+                              <Link2 className="w-3.5 h-3.5" />
+                            )}
+                            {copiedLinkJobId === activeJob.id ? 'Copied' : 'Copy Link'}
+                          </button>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {/* Expandable Glossary & Characters Row */}
+                {(activeJob.bookContext.translatedTitle ||
+                  activeJob.bookContext.characters.length > 0 ||
+                  activeJob.bookContext.glossary.length > 0) && (
+                  <div>
                     <button
                       type="button"
-                      disabled={starting || !activeJob.mode}
-                      onClick={() => void handleStartOrResume()}
-                      className="px-5 py-2.5 rounded-xl bg-[#00A884] hover:bg-[#008f70] disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-2 whitespace-nowrap min-h-[42px]"
+                      onClick={() => setGlossaryExpanded((v) => !v)}
+                      className="w-full px-4 sm:px-5 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-black/[0.02] dark:hover:bg-white/[0.03]"
                     >
-                      {starting ? (
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                      ) : activeJob.completedParagraphs > 0 ? (
-                        <RotateCcw className="w-4 h-4" />
+                      <div className="min-w-0">
+                        <p className="text-sm font-semibold text-slate-900 dark:text-white">
+                          Characters & Glossary
+                        </p>
+                        <p className="text-xs text-slate-500 dark:text-zinc-400">
+                          {activeJob.bookContext.characters.length} characters · {activeJob.bookContext.glossary.length} terms
+                        </p>
+                      </div>
+                      {glossaryExpanded ? (
+                        <ChevronUp className="w-4 h-4 text-slate-400 shrink-0" />
                       ) : (
-                        <Play className="w-4 h-4" />
+                        <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
                       )}
-                      {activeJob.completedParagraphs > 0 ? 'Resume Translation' : 'Start Translation'}
                     </button>
-                  ) : null}
 
-                  {activeJob.status === 'completed' && !activeJob.cloudBackup?.expired && (
-                    <>
-                      <a
-                        href={activeJob.cloudBackup?.downloadUrl || `/api/translate/jobs/${activeJob.id}/download`}
-                        download
-                        className="px-5 py-2.5 rounded-xl bg-[#00A884] hover:bg-[#008f70] text-white text-xs font-semibold inline-flex items-center gap-2 whitespace-nowrap min-h-[42px]"
-                      >
-                        <Download className="w-4 h-4" />
-                        Download Translated .epub
-                      </a>
-                      {activeJob.cloudBackup?.downloadUrl && (
-                        <button
-                          type="button"
-                          onClick={() => void handleCopyDownloadLink(activeJob)}
-                          className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 whitespace-nowrap min-h-[42px]"
-                        >
-                          {copiedLinkJobId === activeJob.id ? (
-                            <Check className="w-3.5 h-3.5 text-[#00A884]" />
-                          ) : (
-                            <Copy className="w-3.5 h-3.5" />
-                          )}
-                          {copiedLinkJobId === activeJob.id ? 'Link Copied' : 'Copy Link'}
-                        </button>
-                      )}
-                    </>
-                  )}
-                </div>
-              </div>
-            </div>
-
-            {/* Live Progress, Background Notice & Account Cloud Backup */}
-            {(activeJob.status === 'running' ||
-              activeJob.status === 'completed' ||
-              activeJob.completedParagraphs > 0 ||
-              activeJob.errorMessage) && (
-              <div className="p-5 rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-slate-800 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    {activeJob.status === 'running' ? (
-                      <Loader2 className="w-4 h-4 text-[#00A884] animate-spin" />
-                    ) : activeJob.status === 'completed' ? (
-                      <CheckCircle2 className="w-4 h-4 text-[#00A884]" />
-                    ) : (
-                      <Clock className="w-4 h-4 text-amber-500" />
-                    )}
-                    <span className="text-sm font-semibold text-slate-900 dark:text-white">
-                      {activeJob.phase === 'context'
-                        ? 'Pass 1: Analyzing characters, honorifics & glossary...'
-                        : activeJob.phase === 'packaging'
-                          ? 'Cloning assets & packaging validated EPUB...'
-                          : activeJob.phase === 'uploading_cloud'
-                            ? 'Saving translated EPUB to your account cloud storage...'
-                            : activeJob.status === 'completed'
-                              ? 'Translation Completed'
-                              : activeJob.status === 'paused'
-                                ? 'Checkpoint Saved (Paused)'
-                                : 'Pass 2: Literary Translation in Progress'}
-                    </span>
-                  </div>
-                  <span className="text-xs font-mono font-bold tabular-nums text-[#00A884]">
-                    {activeJob.progressPercent}% ({activeJob.completedParagraphs}/{activeJob.totalParagraphs} blocks)
-                  </span>
-                </div>
-
-                <div className="h-2.5 w-full rounded-full bg-slate-100 dark:bg-[#202C33] overflow-hidden">
-                  <div
-                    className="h-full rounded-full bg-[#00A884] transition-all duration-300"
-                    style={{ width: `${activeJob.progressPercent}%` }}
-                  />
-                </div>
-
-                {activeJob.status === 'running' && (
-                  <div className="p-3 rounded-xl bg-emerald-500/8 border border-emerald-500/20 flex items-start gap-2.5 text-xs text-slate-700 dark:text-slate-200">
-                    <Cloud className="w-4 h-4 text-[#00A884] shrink-0 mt-0.5" />
-                    <span>
-                      Translating in the background — you can safely close the app or browser. When finished, your translated EPUB link will be saved in your account (7 days for Basic, 30 days for Premium).
-                    </span>
-                  </div>
-                )}
-
-                {activeJob.status === 'completed' && activeJob.cloudBackup && (
-                  <div
-                    className={`p-3.5 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs ${
-                      activeJob.cloudBackup.expired
-                        ? 'bg-red-500/8 border-red-500/25 text-red-700 dark:text-red-300'
-                        : 'bg-[#00A884]/8 border-[#00A884]/25 text-slate-700 dark:text-slate-200'
-                    }`}
-                  >
-                    <div className="flex items-start gap-2.5 min-w-0">
-                      <Cloud
-                        className={`w-4 h-4 shrink-0 mt-0.5 ${
-                          activeJob.cloudBackup.expired ? 'text-red-500' : 'text-[#00A884]'
-                        }`}
-                      />
-                      <div className="space-y-0.5 min-w-0">
-                        <p className="font-semibold text-slate-900 dark:text-white">
-                          {activeJob.cloudBackup.expired
-                            ? 'Cloud download link expired'
-                            : activeJob.cloudBackup.status === 'uploaded'
-                              ? 'Saved in Your Account Cloud Downloads'
-                              : activeJob.cloudBackup.status === 'uploading'
-                                ? 'Uploading EPUB to Account Cloud...'
-                                : 'Ready in Your Account Downloads'}
-                        </p>
-                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                          {activeJob.cloudBackup.expired ? (
-                            'Retention period ended and the cloud copy has been removed.'
-                          ) : activeJob.cloudBackup.retentionDays ? (
-                            <>
-                              {activeJob.cloudBackup.accountTier === 'premium'
-                                ? 'Premium Account · 30-Day Retention'
-                                : 'Basic Account · 7-Day Retention'}
-                              {activeJob.cloudBackup.expiresAt
-                                ? ` · Expires ${formatCloudExpiryDate(activeJob.cloudBackup.expiresAt)}`
-                                : ''}
-                            </>
-                          ) : (
-                            'Download directly from this workspace anytime before expiry.'
-                          )}
-                        </p>
-                      </div>
-                    </div>
-
-                    {!activeJob.cloudBackup.expired && activeJob.cloudBackup.downloadUrl && (
-                      <div className="flex items-center gap-2 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => void handleCopyDownloadLink(activeJob)}
-                          className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111B21] hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 whitespace-nowrap"
-                        >
-                          <Link2 className="w-3.5 h-3.5 text-[#00A884]" />
-                          {copiedLinkJobId === activeJob.id ? 'Copied' : 'Copy Link'}
-                        </button>
-                        <a
-                          href={activeJob.cloudBackup.downloadUrl}
-                          download
-                          className="px-3 py-1.5 rounded-lg bg-[#00A884] hover:bg-[#008f70] text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
-                        >
-                          <Download className="w-3.5 h-3.5" />
-                          Download
-                        </a>
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {activeJob.errorMessage && (
-                  <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/60 flex items-start gap-2 text-xs text-amber-800 dark:text-amber-300">
-                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                    <span>{activeJob.errorMessage}</span>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* Book Context & Dynamic Glossary Panel */}
-            {(activeJob.bookContext.translatedTitle ||
-              activeJob.bookContext.characters.length > 0 ||
-              activeJob.bookContext.glossary.length > 0) && (
-              <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-slate-800 overflow-hidden">
-                <button
-                  type="button"
-                  onClick={() => setGlossaryExpanded((v) => !v)}
-                  className="w-full px-5 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-slate-50/70 dark:hover:bg-[#202C33]/40"
-                >
-                  <div>
-                    <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-                      Book Context, Characters & Glossary
-                    </h3>
-                    <p className="text-xs text-slate-500 dark:text-slate-400">
-                      {activeJob.bookContext.characters.length} characters · {activeJob.bookContext.glossary.length} glossary terms
-                    </p>
-                  </div>
-                  {glossaryExpanded ? (
-                    <ChevronUp className="w-4 h-4 text-slate-400 shrink-0" />
-                  ) : (
-                    <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
-                  )}
-                </button>
-
-                {glossaryExpanded && (
-                  <div className="px-5 pb-5 pt-2 border-t border-slate-100 dark:border-slate-800 space-y-4 text-xs">
-                    {activeJob.bookContext.translatedTitle && (
-                      <div>
-                        <span className="font-semibold text-slate-500 dark:text-slate-400">
-                          Translated Title:{' '}
-                        </span>
-                        <span dir={isTargetRtl ? 'rtl' : 'ltr'} className="font-bold text-slate-900 dark:text-white">
-                          {activeJob.bookContext.translatedTitle}
-                        </span>
-                      </div>
-                    )}
-                    {activeJob.bookContext.summary && (
-                      <p dir={isTargetRtl ? 'rtl' : 'ltr'} className="text-slate-600 dark:text-slate-300 leading-relaxed">
-                        {activeJob.bookContext.summary}
-                      </p>
-                    )}
-
-                    {activeJob.bookContext.characters.length > 0 && (
-                      <div className="space-y-1.5">
-                        <p className="font-semibold text-slate-700 dark:text-slate-200">
-                          Characters & Honorific Consistency
-                        </p>
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                          {activeJob.bookContext.characters.map((ch, idx) => (
-                            <div
-                              key={`${ch.name}-${idx}`}
-                              className="p-2.5 rounded-xl bg-slate-50 dark:bg-[#202C33]/60 border border-slate-100 dark:border-slate-800"
-                            >
-                              <div className="flex items-center justify-between gap-2 font-semibold text-slate-900 dark:text-white">
-                                <span>{ch.name}</span>
-                                <span dir={isTargetRtl ? 'rtl' : 'ltr'} className="text-[#00A884]">
+                    {glossaryExpanded && (
+                      <div className="px-4 sm:px-5 pb-4 pt-1 space-y-3.5 text-xs">
+                        {activeJob.bookContext.translatedTitle && (
+                          <p>
+                            <span className="text-slate-500 dark:text-zinc-400">Title: </span>
+                            <span dir={isTargetRtl ? 'rtl' : 'ltr'} className="font-semibold text-slate-900 dark:text-white">
+                              {activeJob.bookContext.translatedTitle}
+                            </span>
+                          </p>
+                        )}
+                        {activeJob.bookContext.summary && (
+                          <p dir={isTargetRtl ? 'rtl' : 'ltr'} className="text-slate-600 dark:text-zinc-300 leading-relaxed">
+                            {activeJob.bookContext.summary}
+                          </p>
+                        )}
+                        {activeJob.bookContext.characters.length > 0 && (
+                          <div className="divide-y divide-black/[0.05] dark:divide-white/[0.06] rounded-xl bg-black/[0.025] dark:bg-white/[0.03] px-3">
+                            {activeJob.bookContext.characters.map((ch, idx) => (
+                              <div key={`${ch.name}-${idx}`} className="py-2 flex items-center justify-between gap-3">
+                                <span className="font-medium text-slate-800 dark:text-zinc-200 truncate">
+                                  {ch.name}
+                                  {ch.role ? (
+                                    <span className="text-slate-400 dark:text-zinc-500 font-normal"> · {ch.role}</span>
+                                  ) : null}
+                                </span>
+                                <span dir={isTargetRtl ? 'rtl' : 'ltr'} className="font-semibold text-[#1DA855] dark:text-[#25D366] shrink-0">
                                   {ch.translatedName}
                                 </span>
                               </div>
-                              {(ch.role || ch.speechStyle) && (
-                                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                                  {[ch.role, ch.speechStyle].filter(Boolean).join(' · ')}
-                                </p>
-                              )}
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    {activeJob.bookContext.glossary.length > 0 && (
-                      <div className="space-y-1.5">
-                        <p className="font-semibold text-slate-700 dark:text-slate-200">Recurring Terms</p>
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                          {activeJob.bookContext.glossary.map((g, idx) => (
-                            <div
-                              key={`${g.source}-${idx}`}
-                              className="p-2.5 rounded-xl bg-slate-50 dark:bg-[#202C33]/60 border border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2"
-                            >
-                              <span className="font-medium text-slate-800 dark:text-slate-200">{g.source}</span>
-                              <span dir={isTargetRtl ? 'rtl' : 'ltr'} className="font-semibold text-[#00A884]">
-                                {g.target}
-                              </span>
-                            </div>
-                          ))}
-                        </div>
+                            ))}
+                          </div>
+                        )}
+                        {activeJob.bookContext.glossary.length > 0 && (
+                          <div className="divide-y divide-black/[0.05] dark:divide-white/[0.06] rounded-xl bg-black/[0.025] dark:bg-white/[0.03] px-3">
+                            {activeJob.bookContext.glossary.map((g, idx) => (
+                              <div key={`${g.source}-${idx}`} className="py-2 flex items-center justify-between gap-3">
+                                <span className="font-medium text-slate-800 dark:text-zinc-200 truncate">{g.source}</span>
+                                <span dir={isTargetRtl ? 'rtl' : 'ltr'} className="font-semibold text-[#1DA855] dark:text-[#25D366] shrink-0">
+                                  {g.target}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
                 )}
               </div>
             )}
+          </div>
 
-            {/* Chapter List & Reader Modal Launcher */}
-            {activeJob.chapters && activeJob.chapters.length > 0 && (
-              <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-slate-800 overflow-hidden">
-                <div className="px-5 py-3.5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
-                  <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-                    Book Chapters ({activeJob.chapters.length})
+          {/* Secondary Column: Chapters & Library */}
+          <div className="lg:col-span-5 space-y-5 min-w-0">
+            {/* Chapter List */}
+            {activeJob?.chapters && activeJob.chapters.length > 0 && (
+              <section className="rounded-2xl bg-white dark:bg-[#1C1C1E] border border-black/[0.05] dark:border-white/[0.08] overflow-hidden">
+                <div className="px-4 py-3.5 border-b border-black/[0.06] dark:border-white/[0.07] flex items-center justify-between gap-2">
+                  <h3 className="text-sm font-display font-semibold text-slate-900 dark:text-white">
+                    Chapters ({activeJob.chapters.length})
                   </h3>
-                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Click Read to compare Original vs Translated
+                  <span className="text-[11px] text-slate-500 dark:text-zinc-400">
+                    Parallel Reader
                   </span>
                 </div>
-                <div className="divide-y divide-slate-100 dark:divide-slate-800/70 max-h-80 overflow-y-auto p2p-scroll">
+                <div className="divide-y divide-black/[0.06] dark:divide-white/[0.07] max-h-72 overflow-y-auto p2p-scroll">
                   {activeJob.chapters.map((ch) => (
                     <div
                       key={ch.index}
-                      className="px-5 py-3 flex items-center justify-between gap-3 hover:bg-slate-50/70 dark:hover:bg-[#202C33]/40"
+                      className="px-4 py-3 flex items-center justify-between gap-3 hover:bg-black/[0.02] dark:hover:bg-white/[0.03]"
                     >
                       <div className="min-w-0">
-                        <p className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-white truncate">
+                        <p className="text-xs sm:text-sm font-medium text-slate-900 dark:text-white truncate">
                           {ch.index + 1}. {ch.title}
                         </p>
-                        <p className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                          {ch.translatedCount}/{ch.paragraphCount} paragraphs translated · {ch.status}
+                        <p className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-zinc-400">
+                          {ch.translatedCount}/{ch.paragraphCount} · {ch.status}
                         </p>
                       </div>
 
                       <button
                         type="button"
                         onClick={() => void openChapterReader(ch.index)}
-                        className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                        className="px-3 py-1.5 rounded-full ios-glass-btn text-xs font-semibold text-slate-800 dark:text-white inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 min-h-[34px]"
                       >
-                        <Eye className="w-3.5 h-3.5 text-[#00A884]" />
+                        <Eye className="w-3.5 h-3.5 text-[#21C063]" />
                         Read
                       </button>
                     </div>
                   ))}
                 </div>
-              </div>
+              </section>
             )}
-          </div>
-        )}
 
-        {/* Recent & Resumable Translations (Account-Synced & Background Ready) */}
-        <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-slate-800 overflow-hidden">
-          <div className="px-5 py-3.5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
-            <div>
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-                Recent & Resumable Translations
-              </h3>
-              <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                Saved to your account · Continues in background if app closes
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => void loadSessionAndJobs()}
-              className="p-2 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white"
-              aria-label="Refresh recent translations"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${loadingJobs ? 'animate-spin' : ''}`} />
-            </button>
-          </div>
+            {/* Recent & Resumable Library */}
+            <section className="rounded-2xl bg-white dark:bg-[#1C1C1E] border border-black/[0.05] dark:border-white/[0.08] overflow-hidden">
+              <div className="px-4 py-3.5 border-b border-black/[0.06] dark:border-white/[0.07] flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <h3 className="text-sm font-display font-semibold text-slate-900 dark:text-white">
+                    Book Library
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-zinc-400 truncate">
+                    Account-synced · Auto-saved to Saved Messages
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void loadSessionAndJobs()}
+                  aria-label="Refresh book library"
+                  className="w-9 h-9 rounded-full ios-glass-btn flex items-center justify-center text-slate-600 dark:text-zinc-300 shrink-0"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${loadingJobs ? 'animate-spin' : ''}`} />
+                </button>
+              </div>
 
-          {jobs.length === 0 ? (
-            <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
-              No saved EPUB translations yet. Upload a .epub book or load the sample novel above.
-            </div>
-          ) : (
-            <div className="divide-y divide-slate-100 dark:divide-slate-800/70">
-              {jobs.map((job) => {
-                const selected = activeJob?.id === job.id;
-                const cloud = job.cloudBackup;
-                const canDownload = job.status === 'completed' && !cloud?.expired;
-                const dlHref = cloud?.downloadUrl || `/api/translate/jobs/${job.id}/download`;
-                return (
-                  <div
-                    key={job.id}
-                    className={`px-5 py-3 flex items-center justify-between gap-3 transition-colors ${
-                      selected ? 'bg-[#00A884]/8' : 'hover:bg-slate-50/70 dark:hover:bg-[#202C33]/40'
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => void handleSelectJob(job.id)}
-                      className="flex-1 min-w-0 text-left space-y-1"
-                    >
-                      <div className="flex flex-wrap items-center gap-2 min-w-0">
-                        <p className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-white truncate">
-                          {job.title}
-                        </p>
-                        {job.status === 'completed' && cloud && (
-                          <span
-                            className={`px-1.5 py-0.5 rounded-md text-[10px] font-semibold whitespace-nowrap ${
-                              cloud.expired
-                                ? 'bg-red-500/12 text-red-600 dark:text-red-400'
-                                : 'bg-[#00A884]/12 text-[#008069] dark:text-emerald-300'
-                            }`}
-                          >
-                            {cloud.expired
-                              ? 'Expired'
-                              : cloud.accountTier === 'premium'
-                                ? '30d Premium'
-                                : '7d Basic'}
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums truncate">
-                        {job.detectedLanguage} → {job.targetLanguage} · {job.mode || 'mode unset'} · {job.progressPercent}% ({job.status})
-                        {cloud?.expiresAt && !cloud.expired ? ` · Exp ${formatCloudExpiryDate(cloud.expiresAt)}` : ''}
-                      </p>
-                    </button>
-
-                    <div className="flex items-center gap-1 shrink-0">
-                      {canDownload && cloud?.downloadUrl && (
+              {jobs.length === 0 ? (
+                <div className="p-6 text-center text-xs text-slate-500 dark:text-zinc-400">
+                  No EPUB books yet. Upload a .epub or try the sample book.
+                </div>
+              ) : (
+                <div className="divide-y divide-black/[0.06] dark:divide-white/[0.07]">
+                  {jobs.map((job) => {
+                    const selected = activeJob?.id === job.id;
+                    const cloud = job.cloudBackup;
+                    const canDownload = job.status === 'completed' && !cloud?.expired;
+                    const dlHref = cloud?.downloadUrl || `/api/translate/jobs/${job.id}/download`;
+                    return (
+                      <div
+                        key={job.id}
+                        className={`px-4 py-3 flex items-center justify-between gap-2.5 transition-colors ${
+                          selected
+                            ? 'bg-[#21C063]/[0.08]'
+                            : 'hover:bg-black/[0.02] dark:hover:bg-white/[0.03]'
+                        }`}
+                      >
                         <button
                           type="button"
-                          onClick={() => void handleCopyDownloadLink(job)}
-                          className="p-2 rounded-xl text-slate-500 hover:text-[#00A884] hover:bg-[#00A884]/12"
-                          title="Copy account download link"
-                          aria-label={`Copy download link for ${job.title}`}
+                          onClick={() => void handleSelectJob(job.id)}
+                          className="flex-1 min-w-0 text-left space-y-0.5"
                         >
-                          {copiedLinkJobId === job.id ? (
-                            <Check className="w-4 h-4 text-[#00A884]" />
-                          ) : (
-                            <Link2 className="w-4 h-4" />
-                          )}
+                          <p className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-white truncate">
+                            {job.title}
+                          </p>
+                          <p className="text-[11px] text-slate-500 dark:text-zinc-400 font-mono tabular-nums truncate">
+                            {job.detectedLanguage} → {job.targetLanguage} · {job.progressPercent}% · {job.status}
+                            {job.status === 'completed' && cloud
+                              ? cloud.expired
+                                ? ' · Expired'
+                                : cloud.accountTier === 'premium'
+                                  ? ' · 30d'
+                                  : ' · 7d'
+                              : ''}
+                          </p>
                         </button>
-                      )}
-                      {canDownload && (
-                        <a
-                          href={dlHref}
-                          download
-                          className="p-2 rounded-xl text-[#00A884] hover:bg-[#00A884]/15"
-                          title="Download translated EPUB"
-                          aria-label={`Download ${job.title}`}
-                        >
-                          <Download className="w-4 h-4" />
-                        </a>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => void handleDeleteJob(job.id)}
-                        className="p-2 rounded-xl text-slate-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-950/30"
-                        title="Delete translation"
-                        aria-label={`Delete ${job.title}`}
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
+
+                        <div className="flex items-center gap-1 shrink-0">
+                          {canDownload && cloud?.downloadUrl && (
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyDownloadLink(job)}
+                              className="w-8 h-8 rounded-full hover:bg-black/[0.05] dark:hover:bg-white/[0.08] flex items-center justify-center text-slate-500 dark:text-zinc-300 hover:text-[#21C063]"
+                              title="Copy download link"
+                              aria-label={`Copy download link for ${job.title}`}
+                            >
+                              {copiedLinkJobId === job.id ? (
+                                <Check className="w-4 h-4 text-[#21C063]" />
+                              ) : (
+                                <Link2 className="w-4 h-4" />
+                              )}
+                            </button>
+                          )}
+                          {canDownload && (
+                            <a
+                              href={dlHref}
+                              download
+                              className="w-8 h-8 rounded-full hover:bg-[#21C063]/15 flex items-center justify-center text-[#1DA855] dark:text-[#25D366]"
+                              title="Download translated EPUB"
+                              aria-label={`Download ${job.title}`}
+                            >
+                              <Download className="w-4 h-4" />
+                            </a>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteJob(job.id)}
+                            className="w-8 h-8 rounded-full hover:bg-red-500/12 flex items-center justify-center text-slate-400 hover:text-[#FF3B30] dark:hover:text-[#FF453A]"
+                            title="Delete translation"
+                            aria-label={`Delete ${job.title}`}
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          </div>
         </div>
       </div>
 
-      {/* Chapter Reader Modal (Original vs Translated Paragraphs) */}
+      {/* Chapter Parallel Reader Sheet */}
       {readerOpen && (
         <div
-          className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-3 sm:p-6"
+          className="fixed inset-0 z-50 bg-black/55 flex items-end sm:items-center justify-center sm:p-4"
           onClick={() => setReaderOpen(false)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Chapter reader"
         >
           <div
-            className="w-full max-w-4xl max-h-[88dvh] rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col overflow-hidden"
+            className="w-full max-w-4xl max-h-[90dvh] sm:max-h-[86dvh] rounded-t-[28px] sm:rounded-[28px] bg-[#F2F2F7] dark:bg-[#0D0D0F] border border-black/[0.08] dark:border-white/[0.12] shadow-2xl flex flex-col overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+            {/* Mobile grabber */}
+            <div className="pt-2.5 pb-1 flex justify-center sm:hidden">
+              <div className="w-9 h-1 rounded-full bg-slate-300 dark:bg-zinc-600" />
+            </div>
+
+            <div className="px-4 sm:px-6 py-3.5 border-b border-black/[0.06] dark:border-white/[0.08] flex items-center justify-between gap-3">
               <div className="min-w-0">
-                <h3 className="text-sm sm:text-base font-display font-bold text-slate-900 dark:text-white truncate">
+                <h3 className="text-base font-display font-bold text-slate-900 dark:text-white truncate">
                   {readerChapter ? `${readerChapter.index + 1}. ${readerChapter.title}` : 'Chapter Reader'}
                 </h3>
-                <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Original vs {readerChapter?.targetLanguage || activeJob?.targetLanguage} Parallel View
+                <p className="text-xs text-slate-500 dark:text-zinc-400">
+                  Original · {readerChapter?.targetLanguage || activeJob?.targetLanguage}
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => setReaderOpen(false)}
                 aria-label="Close chapter reader"
-                className="p-2 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500"
+                className="w-9 h-9 rounded-full ios-glass-btn flex items-center justify-center text-slate-700 dark:text-zinc-200 shrink-0"
               >
-                <X className="w-5 h-5" />
+                <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="flex-1 overflow-y-auto p2p-scroll p-4 sm:p-6 space-y-4">
+            <div className="flex-1 overflow-y-auto p2p-scroll p-4 sm:p-6">
               {readerLoading || !readerChapter ? (
-                <div className="py-16 flex items-center justify-center gap-2 text-sm text-slate-500">
-                  <Loader2 className="w-4 h-4 animate-spin text-[#00A884]" />
-                  Loading chapter blocks...
+                <div className="py-16 flex items-center justify-center gap-2 text-sm text-slate-500 dark:text-zinc-400">
+                  <Loader2 className="w-4 h-4 animate-spin text-[#21C063]" />
+                  Loading chapter...
                 </div>
               ) : readerChapter.segments.length === 0 ? (
-                <p className="text-sm text-center text-slate-500 py-10">
-                  No reading text paragraphs in this spine item.
+                <p className="text-sm text-center text-slate-500 dark:text-zinc-400 py-10">
+                  No reading paragraphs in this chapter.
                 </p>
               ) : (
-                readerChapter.segments.map((seg) => (
-                  <div
-                    key={seg.id}
-                    className="p-4 rounded-xl bg-slate-50 dark:bg-[#0B141A] border border-slate-200/80 dark:border-slate-800 space-y-2.5"
-                  >
-                    <p className="text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
-                      {seg.originalText}
-                    </p>
-                    <div className="border-t border-slate-200/80 dark:border-slate-800 pt-2.5">
+                <div className="rounded-2xl bg-white dark:bg-[#1C1C1E] border border-black/[0.05] dark:border-white/[0.08] divide-y divide-black/[0.06] dark:divide-white/[0.07] overflow-hidden">
+                  {readerChapter.segments.map((seg) => (
+                    <div key={seg.id} className="p-4 sm:p-5 space-y-2">
+                      <p className="text-sm text-slate-600 dark:text-zinc-400 leading-relaxed">
+                        {seg.originalText}
+                      </p>
                       {seg.translatedHtml ? (
                         <p
                           dir={readerChapter.targetLanguage === 'Urdu' ? 'rtl' : 'ltr'}
-                          className={`text-sm sm:text-base font-medium text-slate-900 dark:text-emerald-100 ${
+                          className={`text-sm sm:text-base font-medium text-slate-900 dark:text-white ${
                             readerChapter.targetLanguage === 'Urdu' ? 'leading-[2]' : 'leading-relaxed'
                           }`}
                         >
                           {seg.translatedHtml.replace(/<[^>]+>/g, '')}
                         </p>
                       ) : (
-                        <p className="text-xs italic text-slate-400">
+                        <p className="text-xs italic text-slate-400 dark:text-zinc-500">
                           {activeJob?.status === 'completed'
                             ? 'Original text preserved for this paragraph.'
-                            : 'Not yet translated — press Start / Resume to translate this paragraph.'}
+                            : 'Not yet translated.'}
                         </p>
                       )}
                     </div>
-                  </div>
-                ))
+                  ))}
+                </div>
               )}
             </div>
           </div>

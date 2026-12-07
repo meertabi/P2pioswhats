@@ -42,7 +42,9 @@ export function ExclusiveEmojiImg({
   );
 }
 
-function renderPlainHighlightedSegment(
+const URL_SPLIT_REGEX = /(https?:\/\/[^\s<>"']+)/gi;
+
+function renderHighlightedWords(
   segment: string,
   query: string | undefined,
   keyPrefix: string
@@ -77,6 +79,44 @@ function renderPlainHighlightedSegment(
   }
 
   return parts;
+}
+
+function renderPlainHighlightedSegment(
+  segment: string,
+  query: string | undefined,
+  keyPrefix: string
+): React.ReactNode {
+  if (!/https?:\/\//i.test(segment)) {
+    return renderHighlightedWords(segment, query, keyPrefix);
+  }
+
+  const chunks = segment.split(URL_SPLIT_REGEX);
+  return chunks.map((chunk, idx) => {
+    if (!chunk) return null;
+    if (/^https?:\/\//i.test(chunk)) {
+      const trimmed = chunk.replace(/[),.;:!?]+$/, '');
+      const trailing = chunk.slice(trimmed.length);
+      return (
+        <React.Fragment key={`${keyPrefix}-url-${idx}`}>
+          <a
+            href={trimmed}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={(e) => e.stopPropagation()}
+            className="underline decoration-[#1DA855]/60 dark:decoration-[#25D366]/70 text-[#0B7A43] dark:text-[#4ADE80] font-medium break-all hover:opacity-80"
+          >
+            {renderHighlightedWords(trimmed, query, `${keyPrefix}-u-${idx}`)}
+          </a>
+          {trailing}
+        </React.Fragment>
+      );
+    }
+    return (
+      <React.Fragment key={`${keyPrefix}-t-${idx}`}>
+        {renderHighlightedWords(chunk, query, `${keyPrefix}-t-${idx}`)}
+      </React.Fragment>
+    );
+  });
 }
 
 interface RichEmojiTextProps {

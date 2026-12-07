@@ -4045,7 +4045,7 @@ export function ChatWorkspace({
                     </button>
                   </div>
                 ) : (
-                  <AITranslateStudio />
+                  <AITranslateStudio onScrollChange={setSidebarScrolled} />
                 )}
               </motion.div>
             ) : sidebarTab === 'calls' ? (
@@ -4610,7 +4610,7 @@ export function ChatWorkspace({
             : 'hidden md:flex'
         } flex-1 flex-col min-w-0 ${
           isDesktopViewport && sidebarTab === 'translate'
-            ? 'bg-[#F8FAFC] dark:bg-black'
+            ? 'bg-[#F2F2F7] dark:bg-black'
             : activeConversation?.chatTheme && activeConversation.chatTheme !== 'default'
               ? `chat-theme-${activeConversation.chatTheme}`
               : theme === 'dark'
