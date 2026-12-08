@@ -2423,7 +2423,7 @@ export function ChatWorkspace({
     if (!activeConversation || !identityKeys) return;
 
     if (isOffline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
-      showToast('Offline — messages send nahi honge', 'error');
+      showToast("You're offline. Messages can't be sent right now.", 'error');
       return;
     }
 
@@ -5491,7 +5491,7 @@ export function ChatWorkspace({
                   </div>
                 ) : isOffline ? (
                   <div className="py-2.5 px-4 rounded-full ios-glass-pill text-xs font-medium text-amber-700 dark:text-amber-300 text-center flex items-center justify-center gap-2">
-                    <span>Offline — messages send nahi honge</span>
+                    <span>You&apos;re offline. Messages can&apos;t be sent right now.</span>
                   </div>
                 ) : (
                   <form onSubmit={handleSendMessage} className="flex items-center gap-2">

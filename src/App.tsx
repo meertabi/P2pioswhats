@@ -8,7 +8,6 @@ import { ThemeProvider } from './context/ThemeContext.tsx';
 import { ToastProvider, useToast } from './context/ToastContext.tsx';
 import { AuthProvider, useAuth } from './context/AuthContext.tsx';
 import { CallProvider, useCalls } from './context/CallContext.tsx';
-import { OfflineIndicator } from './components/OfflineIndicator.tsx';
 import {
   getNavigationState,
   goBack as navGoBack,
@@ -379,7 +378,6 @@ function AppRouter() {
       <Suspense fallback={<div className="min-h-[100dvh] bg-white dark:bg-black" />}>
         {renderPage()}
       </Suspense>
-      <OfflineIndicator />
     </>
   );
 }

@@ -551,7 +551,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
                   if (bytesSent === 0) {
                     callError(role, 'Outbound audio bytesSent is 0 after 3s');
                     showToast(
-                      'Microphone se awaaz nahi ja rahi. App me Microphone permission check karein.',
+                      "Your microphone isn't sending any audio. Please check the app's microphone permission.",
                       'error'
                     );
                   }
@@ -972,8 +972,8 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
               ) {
                 callError('conn', 'Call connecting timed out after 12s');
                 const toastMsg = !live.hasTurnRelay
-                  ? 'Connection nahi ban saki. Mobile data par TURN relay zaroori hai.'
-                  : 'Network issue — dobara try karein';
+                  ? "Couldn't connect the call. A TURN relay is required on mobile data."
+                  : 'Network issue. Please try again.';
                 void markCallEndedAndCleanup('failed', 'hangup', toastMsg);
               }
             }, 12000);
@@ -1040,8 +1040,8 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
                 const live = activeCallRef.current;
                 if (live && live.callId === params.callId && live.state !== 'active') {
                   const toastMsg = !live.hasTurnRelay
-                    ? 'Connection nahi ban saki. Mobile data par TURN relay zaroori hai.'
-                    : 'Network issue — dobara try karein';
+                    ? "Couldn't connect the call. A TURN relay is required on mobile data."
+                    : 'Network issue. Please try again.';
                   void markCallEndedAndCleanup('failed', 'hangup', toastMsg);
                 }
               }, 8000);
@@ -1085,7 +1085,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
             }
           }
           const toastMsg = !current.hasTurnRelay
-            ? 'Connection nahi ban saki. Mobile data par TURN relay zaroori hai.'
+            ? "Couldn't connect the call. A TURN relay is required on mobile data."
             : 'Voice connection failed. Check microphone or network firewall/TURN settings.';
           void markCallEndedAndCleanup('failed', 'hangup', toastMsg);
         }
@@ -1407,8 +1407,8 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
                         ) {
                           callError('conn', 'Call connecting timed out after 12s');
                           const toastMsg = !live.hasTurnRelay
-                            ? 'Connection nahi ban saki. Mobile data par TURN relay zaroori hai.'
-                            : 'Network issue — dobara try karein';
+                            ? "Couldn't connect the call. A TURN relay is required on mobile data."
+                            : 'Network issue. Please try again.';
                           void markCallEndedAndCleanup('failed', 'hangup', toastMsg);
                         }
                       }, 12000);
@@ -1715,7 +1715,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
       if (!patchRes.ok) {
         if (patchRes.status === 409 || patchRes.status === 403) {
           callLog('callee', `Accept call rejected with status ${patchRes.status} — call already ended`);
-          showToast('Ye call khatam ho chuki hai', 'info');
+          showToast('This call has already ended.', 'info');
           sendWsEvent('call:signal', {
             callId: current.callId,
             conversationId: current.conversationId,
@@ -1741,8 +1741,8 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
           ) {
             callError('conn', 'Call connecting timed out after 12s');
             const toastMsg = !live.hasTurnRelay
-              ? 'Connection nahi ban saki. Mobile data par TURN relay zaroori hai.'
-              : 'Network issue — dobara try karein';
+              ? "Couldn't connect the call. A TURN relay is required on mobile data."
+              : 'Network issue. Please try again.';
             void markCallEndedAndCleanup('failed', 'hangup', toastMsg);
           }
         }, 12000);
@@ -2075,8 +2075,8 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
                   ) {
                     callError('conn', 'Call connecting timed out after 12s');
                     const toastMsg = !live.hasTurnRelay
-                      ? 'Connection nahi ban saki. Mobile data par TURN relay zaroori hai.'
-                      : 'Network issue — dobara try karein';
+                      ? "Couldn't connect the call. A TURN relay is required on mobile data."
+                      : 'Network issue. Please try again.';
                     void markCallEndedAndCleanup('failed', 'hangup', toastMsg);
                   }
                 }, 12000);
