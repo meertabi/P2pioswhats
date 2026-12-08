@@ -1442,40 +1442,77 @@ export function createApiRouter(): express.Router {
     }
 
     const rawQ = String(req.query.q || '').trim().replace(/^@/, '');
-    if (rawQ.length < 2) {
+    if (rawQ.length < 1) {
       res.json({ users: [] });
       return;
     }
 
-    const pattern = `%${rawQ.toLowerCase()}%`;
+    const exactLower = rawQ.toLowerCase();
     const exactCode = rawQ.toUpperCase();
+    const escapedLower = exactLower.replace(/[\\%_]/g, '\\$&');
+    const escapedUpper = exactCode.replace(/[\\%_]/g, '\\$&');
+    const pattern = `%${escapedLower}%`;
+    const codePattern = `%${escapedUpper}%`;
 
     const rows = db
       .prepare(
-        `SELECT p.*, s.photo_visibility, s.show_last_seen, s.show_online_status, s.show_read_receipts, s.private_account
+        `SELECT p.*,
+                s.photo_visibility, s.show_last_seen, s.show_online_status, s.show_read_receipts, s.private_account,
+                EXISTS (
+                  SELECT 1
+                  FROM conversation_members cm_me
+                  JOIN conversation_members cm_peer
+                    ON cm_peer.conversation_id = cm_me.conversation_id
+                  WHERE cm_me.user_id = ?
+                    AND cm_peer.user_id = p.id
+                ) AS has_prior_chat
          FROM profiles p
          LEFT JOIN user_settings s ON s.user_id = p.id
          WHERE p.id <> ?
            AND p.account_status = 'active'
            AND (
-             p.username_lower LIKE ?
+             p.username_lower = ?
              OR UPPER(p.user_code) = ?
-             OR LOWER(p.display_name) LIKE ?
+             OR (
+               EXISTS (
+                 SELECT 1
+                 FROM conversation_members cm_me
+                 JOIN conversation_members cm_peer
+                   ON cm_peer.conversation_id = cm_me.conversation_id
+                 WHERE cm_me.user_id = ?
+                   AND cm_peer.user_id = p.id
+               )
+               AND (
+                 p.username_lower LIKE ? ESCAPE '\\'
+                 OR UPPER(p.user_code) LIKE ? ESCAPE '\\'
+                 OR LOWER(p.display_name) LIKE ? ESCAPE '\\'
+               )
+             )
            )
          ORDER BY
            CASE WHEN p.username_lower = ? OR UPPER(p.user_code) = ? THEN 0 ELSE 1 END,
+           has_prior_chat DESC,
            p.username_lower ASC
          LIMIT 25`
       )
-      .all(req.userId!, pattern, exactCode, pattern, rawQ.toLowerCase(), exactCode) as unknown as (ProfileRow &
-      SettingsRow)[];
+      .all(
+        req.userId!,
+        req.userId!,
+        exactLower,
+        exactCode,
+        req.userId!,
+        pattern,
+        codePattern,
+        pattern,
+        exactLower,
+        exactCode
+      ) as unknown as (ProfileRow & SettingsRow & { has_prior_chat?: number })[];
 
     const results = rows
       .filter((r) => !isBlockedBetween(req.userId!, r.id))
       .filter((r) => {
-        const isPrivate = Boolean(r.private_account || r.is_private);
-        if (!isPrivate) return true;
-        return r.username.toLowerCase() === rawQ.toLowerCase() || r.user_code.toUpperCase() === exactCode;
+        if (r.has_prior_chat) return true;
+        return r.username.toLowerCase() === exactLower || r.user_code.toUpperCase() === exactCode;
       })
       .map((r) =>
         sanitizePeerProfile(r, r, req.userId!, onlineUserIds, {

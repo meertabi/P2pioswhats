@@ -95,7 +95,7 @@ export function IosNewChatSheet({
   }, [open, query, userSearchEnabled]);
 
   const frequentContacts = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = query.trim().toLowerCase().replace(/^@/, '');
     return conversations
       .filter((c) => !c.isSelfChat)
       .filter((c) => {
@@ -167,7 +167,7 @@ export function IosNewChatSheet({
                   onChange={(e) => setQuery(e.target.value)}
                   placeholder={
                     userSearchEnabled
-                      ? 'Search @username, name, or User ID...'
+                      ? 'Search contacts or exact @username / User ID...'
                       : 'Filter existing contacts...'
                   }
                   className="w-full pl-10 pr-9 py-2.5 rounded-full bg-black/[0.06] dark:bg-zinc-800/90 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-[#21C063]"
@@ -302,8 +302,8 @@ export function IosNewChatSheet({
                     {query.trim().length >= 2
                       ? searching
                         ? 'Searching users...'
-                        : 'No matching contacts or users found.'
-                      : 'Search by @username or User ID above to start an encrypted chat.'}
+                        : 'No matching users found. New users appear only when searched by exact @username or User ID.'
+                      : 'Search by exact @username or User ID above to start an encrypted chat.'}
                   </div>
                 ) : (
                   <div className="rounded-2xl bg-white dark:bg-[#1C1C1E] border border-black/[0.06] dark:border-white/[0.08] divide-y divide-black/[0.06] dark:divide-white/[0.07] overflow-hidden">
