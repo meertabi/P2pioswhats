@@ -433,3 +433,224 @@ export async function deleteFileVersionFromB2(fileId: string, fileName: string):
     throw new Error(`b2_delete_file_version failed (${res.status}): ${text.slice(0, 160)}`);
   }
 }
+
+export async function startB2LargeFile(params: {
+  fileName: string;
+  contentType?: string;
+}): Promise<{ fileId: string; fileName: string; bucketId: string }> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      const auth = await authorizeB2(attempt > 0);
+      const bucketId = await resolveBucketId(auth);
+
+      const res = await fetch(`${auth.apiUrl}/b2api/v2/b2_start_large_file`, {
+        method: 'POST',
+        headers: {
+          Authorization: auth.authorizationToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          bucketId,
+          fileName: params.fileName,
+          contentType: params.contentType || 'application/octet-stream',
+        }),
+      });
+
+      if (res.status === 401 && attempt < 2) {
+        cachedAuthSession = null;
+        continue;
+      }
+      if (!res.ok) {
+        const msg = await res.text().catch(() => '');
+        throw new Error(
+          `b2_start_large_file failed (${res.status})${msg ? `: ${msg.slice(0, 180)}` : ''}`
+        );
+      }
+
+      const data = (await res.json()) as {
+        fileId?: string;
+        fileName?: string;
+        bucketId?: string;
+      };
+      if (!data.fileId) {
+        throw new Error('Backblaze B2 did not return a large fileId.');
+      }
+      return {
+        fileId: data.fileId,
+        fileName: data.fileName || params.fileName,
+        bucketId: data.bucketId || bucketId,
+      };
+    } catch (err) {
+      lastErr = err;
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+      }
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('Failed to start Backblaze B2 large file.');
+}
+
+export async function uploadB2LargeFilePart(params: {
+  fileId: string;
+  partNumber: number; // 1-indexed
+  buffer: Buffer;
+}): Promise<{ fileId: string; partNumber: number; contentSha1: string; contentLength: number }> {
+  const sha1 = crypto.createHash('sha1').update(params.buffer).digest('hex');
+
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      const auth = await authorizeB2(attempt > 0);
+
+      const urlRes = await fetch(`${auth.apiUrl}/b2api/v2/b2_get_upload_part_url`, {
+        method: 'POST',
+        headers: {
+          Authorization: auth.authorizationToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ fileId: params.fileId }),
+      });
+
+      if (urlRes.status === 401 && attempt < 2) {
+        cachedAuthSession = null;
+        continue;
+      }
+      if (!urlRes.ok) {
+        const msg = await urlRes.text().catch(() => '');
+        throw new Error(
+          `b2_get_upload_part_url failed (${urlRes.status})${msg ? `: ${msg.slice(0, 180)}` : ''}`
+        );
+      }
+
+      const partTarget = (await urlRes.json()) as {
+        uploadUrl?: string;
+        authorizationToken?: string;
+      };
+      if (!partTarget.uploadUrl || !partTarget.authorizationToken) {
+        throw new Error('Missing uploadUrl from b2_get_upload_part_url.');
+      }
+
+      const upRes = await fetch(partTarget.uploadUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: partTarget.authorizationToken,
+          'X-Bz-Part-Number': String(params.partNumber),
+          'Content-Length': String(params.buffer.length),
+          'X-Bz-Content-Sha1': sha1,
+        },
+        body: new Uint8Array(params.buffer),
+      });
+
+      if ((upRes.status === 401 || upRes.status === 503) && attempt < 2) {
+        continue;
+      }
+      if (!upRes.ok) {
+        const msg = await upRes.text().catch(() => '');
+        throw new Error(
+          `b2_upload_part failed (${upRes.status})${msg ? `: ${msg.slice(0, 180)}` : ''}`
+        );
+      }
+
+      const uploaded = (await upRes.json()) as {
+        fileId?: string;
+        partNumber?: number;
+        contentSha1?: string;
+        contentLength?: number;
+      };
+
+      return {
+        fileId: uploaded.fileId || params.fileId,
+        partNumber: uploaded.partNumber ?? params.partNumber,
+        contentSha1: uploaded.contentSha1 || sha1,
+        contentLength:
+          typeof uploaded.contentLength === 'number'
+            ? uploaded.contentLength
+            : params.buffer.length,
+      };
+    } catch (err) {
+      lastErr = err;
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
+      }
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('Failed to upload part to Backblaze B2.');
+}
+
+export async function finishB2LargeFile(params: {
+  fileId: string;
+  partSha1Array: string[];
+}): Promise<B2UploadedFile> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      const auth = await authorizeB2(attempt > 0);
+      const res = await fetch(`${auth.apiUrl}/b2api/v2/b2_finish_large_file`, {
+        method: 'POST',
+        headers: {
+          Authorization: auth.authorizationToken,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          fileId: params.fileId,
+          partSha1Array: params.partSha1Array,
+        }),
+      });
+
+      if (res.status === 401 && attempt < 2) {
+        cachedAuthSession = null;
+        continue;
+      }
+      if (!res.ok) {
+        const msg = await res.text().catch(() => '');
+        throw new Error(
+          `b2_finish_large_file failed (${res.status})${msg ? `: ${msg.slice(0, 180)}` : ''}`
+        );
+      }
+
+      const finished = (await res.json()) as {
+        fileId?: string;
+        fileName?: string;
+        bucketId?: string;
+        contentSha1?: string;
+        contentLength?: number;
+      };
+      if (!finished.fileId) {
+        throw new Error('Backblaze B2 finished large file without returning fileId.');
+      }
+
+      return {
+        fileId: finished.fileId,
+        fileName: finished.fileName || '',
+        bucketId: finished.bucketId || '',
+        contentSha1: finished.contentSha1 || '',
+        sizeBytes: typeof finished.contentLength === 'number' ? finished.contentLength : 0,
+        downloadUrl: buildB2DownloadUrl(auth.downloadUrl, finished.fileId),
+      };
+    } catch (err) {
+      lastErr = err;
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+      }
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('Failed to finalize Backblaze B2 large file.');
+}
+
+export async function cancelB2LargeFile(fileId: string): Promise<void> {
+  if (!isB2Configured() || !fileId) return;
+  try {
+    const auth = await authorizeB2();
+    await fetch(`${auth.apiUrl}/b2api/v2/b2_cancel_large_file`, {
+      method: 'POST',
+      headers: {
+        Authorization: auth.authorizationToken,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ fileId }),
+    });
+  } catch {
+    // Best-effort cleanup
+  }
+}

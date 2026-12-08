@@ -5,10 +5,15 @@ import { Readable } from 'node:stream';
 import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
 import type { Request, Response } from 'express';
 import { DATA_DIR, db } from './db.ts';
+import { decryptServerEnvelope, encryptServerEnvelope } from './auth.ts';
 import {
+  cancelB2LargeFile,
   deleteFileVersionFromB2,
   downloadFileFromB2ById,
+  finishB2LargeFile,
   isB2Configured,
+  startB2LargeFile,
+  uploadB2LargeFilePart,
   uploadFileToB2,
 } from './b2.ts';
 import { deletePlatformSettingFromCloud, persistPlatformSettingsToCloud } from './cloudSync.ts';
@@ -193,7 +198,7 @@ function sanitizeDownloadFileName(
   version: string
 ): string {
   const ext = EXPECTED_EXTENSION[platform];
-  const baseRaw = path.basename(String(originalName || ''), ext);
+  const baseRaw = path.basename(String(originalName || '')).replace(/\.(apk|exe)$/i, '');
   const safeBase = baseRaw
     .replace(/[^a-zA-Z0-9._-]+/g, '-')
     .replace(/^-+|-+$/g, '')
@@ -375,6 +380,402 @@ export async function saveAppRelease(params: {
     downloadUrl: buildDownloadUrl(nextRecord),
     fileAvailable: true,
   };
+}
+
+export const RELEASE_CHUNK_SIZE_BYTES = 6 * 1024 * 1024;
+export const MAX_RELEASE_FILE_BYTES = 300 * 1024 * 1024;
+const CHUNK_SESSION_TTL_MS = 2 * 60 * 60 * 1000;
+
+interface ChunkUploadSessionMeta {
+  uploadId: string;
+  storageMode: 'b2-large' | 'local';
+  platform: AppReleasePlatform;
+  fileName: string;
+  downloadFileName: string;
+  contentType: string;
+  totalSize: number;
+  totalChunks: number;
+  version: string;
+  notes: string;
+  updatedBy: string | null;
+  b2FileId: string | null;
+  b2FileName: string | null;
+  expiresAtMs: number;
+}
+
+function getChunkDir(uploadId: string): string {
+  if (!/^[a-f0-9-]{36}$/i.test(uploadId)) {
+    throw new Error('Invalid upload session ID.');
+  }
+  const dir = path.resolve(RELEASES_TMP_DIR, `chunk_${uploadId}`);
+  if (!dir.startsWith(RELEASES_TMP_DIR + path.sep)) {
+    throw new Error('Invalid upload session path.');
+  }
+  return dir;
+}
+
+function pruneStaleChunkUploads(): void {
+  try {
+    const entries = fs.readdirSync(RELEASES_TMP_DIR, { withFileTypes: true });
+    const cutoffMs = Date.now() - CHUNK_SESSION_TTL_MS;
+    for (const entry of entries) {
+      if (!entry.name.startsWith('chunk_') && !entry.name.startsWith('assembled_')) continue;
+      const fullPath = path.resolve(RELEASES_TMP_DIR, entry.name);
+      try {
+        const stat = fs.statSync(fullPath);
+        if (stat.mtimeMs < cutoffMs) {
+          fs.rmSync(fullPath, { recursive: true, force: true });
+        }
+      } catch {
+        // Ignore stat/unlink errors
+      }
+    }
+  } catch {
+    // Ignore dir scan errors
+  }
+}
+
+function parseChunkSessionToken(
+  uploadToken: string | undefined | null,
+  platform: AppReleasePlatform,
+  uploadId: string
+): ChunkUploadSessionMeta {
+  const plain = decryptServerEnvelope(uploadToken || '');
+  if (!plain) {
+    throw new Error('Upload session expired or invalid. Please retry.');
+  }
+  let meta: ChunkUploadSessionMeta;
+  try {
+    meta = JSON.parse(plain) as ChunkUploadSessionMeta;
+  } catch {
+    throw new Error('Invalid upload session metadata.');
+  }
+  if (
+    !meta ||
+    meta.uploadId !== uploadId ||
+    meta.platform !== platform ||
+    !Number.isFinite(meta.expiresAtMs) ||
+    meta.expiresAtMs < Date.now()
+  ) {
+    throw new Error('Upload session expired or mismatched. Please retry.');
+  }
+  return meta;
+}
+
+export async function initAppReleaseChunkUpload(params: {
+  platform: AppReleasePlatform;
+  fileName: string;
+  totalSize: number;
+  totalChunks: number;
+  version: string;
+  notes?: string;
+  updatedBy?: string | null;
+}): Promise<{
+  uploadId: string;
+  uploadToken: string;
+  chunkSizeBytes: number;
+  storageMode: 'b2-large' | 'local';
+}> {
+  pruneStaleChunkUploads();
+
+  const expectedExt = EXPECTED_EXTENSION[params.platform];
+  if (!String(params.fileName || '').toLowerCase().endsWith(expectedExt)) {
+    throw new Error(`Invalid file type. Expected a ${expectedExt} installer file.`);
+  }
+  if (
+    !Number.isFinite(params.totalSize) ||
+    params.totalSize <= 0 ||
+    params.totalSize > MAX_RELEASE_FILE_BYTES
+  ) {
+    throw new Error('Installer file must be between 1 byte and 300 MB.');
+  }
+  if (
+    !Number.isInteger(params.totalChunks) ||
+    params.totalChunks < 1 ||
+    params.totalChunks > 100
+  ) {
+    throw new Error('Invalid chunk count for installer upload.');
+  }
+
+  const version = sanitizeVersionString(params.version);
+  const notes = String(params.notes || '').trim().slice(0, 300);
+  const uploadId = crypto.randomUUID();
+  const originalBase = path.basename(params.fileName);
+  const downloadFileName = sanitizeDownloadFileName(params.platform, originalBase, version);
+  const contentType = RELEASE_CONTENT_TYPE[params.platform];
+
+  let storageMode: 'b2-large' | 'local' = 'local';
+  let b2FileId: string | null = null;
+  let b2FileName: string | null = null;
+
+  if (isB2Configured()) {
+    const objectName = `releases/${params.platform}/${Date.now()}-${uploadId.slice(0, 8)}-${downloadFileName}`;
+    const started = await startB2LargeFile({
+      fileName: objectName,
+      contentType,
+    });
+    storageMode = 'b2-large';
+    b2FileId = started.fileId;
+    b2FileName = started.fileName || objectName;
+  } else {
+    const chunkDir = getChunkDir(uploadId);
+    fs.mkdirSync(chunkDir, { recursive: true });
+  }
+
+  const meta: ChunkUploadSessionMeta = {
+    uploadId,
+    storageMode,
+    platform: params.platform,
+    fileName: originalBase,
+    downloadFileName,
+    contentType,
+    totalSize: Math.floor(params.totalSize),
+    totalChunks: params.totalChunks,
+    version,
+    notes,
+    updatedBy: params.updatedBy || null,
+    b2FileId,
+    b2FileName,
+    expiresAtMs: Date.now() + CHUNK_SESSION_TTL_MS,
+  };
+
+  if (storageMode === 'local') {
+    const chunkDir = getChunkDir(uploadId);
+    fs.writeFileSync(path.resolve(chunkDir, 'session.json'), JSON.stringify(meta), 'utf8');
+  }
+
+  const uploadToken = encryptServerEnvelope(JSON.stringify(meta));
+  return {
+    uploadId,
+    uploadToken,
+    chunkSizeBytes: RELEASE_CHUNK_SIZE_BYTES,
+    storageMode,
+  };
+}
+
+export async function saveAppReleaseChunkPart(params: {
+  platform: AppReleasePlatform;
+  uploadId: string;
+  uploadToken?: string | null;
+  chunkIndex: number;
+  chunkBuffer: Buffer;
+}): Promise<{ partSha1: string }> {
+  const meta = parseChunkSessionToken(params.uploadToken, params.platform, params.uploadId);
+
+  if (
+    !Number.isInteger(params.chunkIndex) ||
+    params.chunkIndex < 0 ||
+    params.chunkIndex >= meta.totalChunks
+  ) {
+    throw new Error('Invalid chunk index.');
+  }
+  if (!params.chunkBuffer || params.chunkBuffer.length === 0) {
+    throw new Error('Uploaded chunk cannot be empty.');
+  }
+
+  if (params.chunkIndex === 0) {
+    if (params.chunkBuffer.length < 2) {
+      throw new Error('Uploaded file is empty or corrupted.');
+    }
+    if (params.platform === 'android') {
+      const isZip =
+        params.chunkBuffer[0] === 0x50 &&
+        params.chunkBuffer[1] === 0x4b &&
+        (params.chunkBuffer[2] === 0x03 || params.chunkBuffer[2] === 0x05);
+      if (!isZip) {
+        throw new Error('Invalid APK file. Please upload a signed Android .apk package.');
+      }
+    } else {
+      const isExe = params.chunkBuffer[0] === 0x4d && params.chunkBuffer[1] === 0x5a;
+      if (!isExe) {
+        throw new Error('Invalid Windows installer. Please upload a valid .exe executable.');
+      }
+    }
+  }
+
+  if (meta.storageMode === 'b2-large' && meta.b2FileId) {
+    const uploaded = await uploadB2LargeFilePart({
+      fileId: meta.b2FileId,
+      partNumber: params.chunkIndex + 1,
+      buffer: params.chunkBuffer,
+    });
+    return { partSha1: uploaded.contentSha1 };
+  }
+
+  const chunkDir = getChunkDir(params.uploadId);
+  fs.mkdirSync(chunkDir, { recursive: true });
+  const partPath = path.resolve(chunkDir, `part_${String(params.chunkIndex).padStart(5, '0')}.bin`);
+  fs.writeFileSync(partPath, params.chunkBuffer);
+  const sha1 = crypto.createHash('sha1').update(params.chunkBuffer).digest('hex');
+  return { partSha1: sha1 };
+}
+
+async function appendFileToStream(srcPath: string, destStream: fs.WriteStream): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const readStream = fs.createReadStream(srcPath);
+    readStream.on('error', reject);
+    readStream.on('end', resolve);
+    readStream.pipe(destStream, { end: false });
+  });
+}
+
+export async function completeAppReleaseChunkUpload(params: {
+  platform: AppReleasePlatform;
+  uploadId: string;
+  uploadToken?: string | null;
+  partSha1s?: string[];
+  clientSha256?: string | null;
+  updatedBy?: string | null;
+}): Promise<AdminAppReleaseRecord> {
+  const meta = parseChunkSessionToken(params.uploadToken, params.platform, params.uploadId);
+
+  if (meta.storageMode === 'b2-large' && meta.b2FileId) {
+    const partSha1s = Array.isArray(params.partSha1s) ? params.partSha1s : [];
+    if (partSha1s.length !== meta.totalChunks) {
+      throw new Error(
+        `Missing upload part checksums (expected ${meta.totalChunks}, got ${partSha1s.length}). Please retry.`
+      );
+    }
+    for (const sha of partSha1s) {
+      if (typeof sha !== 'string' || !/^[a-f0-9]{40}$/i.test(sha)) {
+        throw new Error('Invalid chunk SHA-1 checksum.');
+      }
+    }
+
+    const finished = await finishB2LargeFile({
+      fileId: meta.b2FileId,
+      partSha1Array: partSha1s,
+    });
+
+    const cleanSha256 =
+      typeof params.clientSha256 === 'string' && /^[a-f0-9]{64}$/i.test(params.clientSha256.trim())
+        ? params.clientSha256.trim().toLowerCase()
+        : '';
+    const now = new Date().toISOString();
+    const prevRecord = readStoredRelease(params.platform);
+
+    const nextRecord: StoredAppReleaseRecord = {
+      platform: params.platform,
+      version: meta.version,
+      fileName: meta.downloadFileName,
+      notes: meta.notes,
+      sizeBytes: finished.sizeBytes > 0 ? finished.sizeBytes : meta.totalSize,
+      sha256: cleanSha256,
+      contentType: meta.contentType,
+      storageProvider: 'b2',
+      localFileName: null,
+      b2FileId: finished.fileId,
+      b2FileName: finished.fileName || meta.b2FileName,
+      updatedAt: now,
+      updatedBy: params.updatedBy ?? meta.updatedBy,
+    };
+
+    db.prepare(
+      `INSERT INTO platform_settings (key, value, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+    ).run(PLATFORM_SETTINGS_KEY[params.platform], JSON.stringify(nextRecord), now);
+
+    void persistPlatformSettingsToCloud().catch((err) => {
+      console.warn(
+        '[app-releases] Cloud SQL sync warning:',
+        err instanceof Error ? err.message : err
+      );
+    });
+
+    if (
+      prevRecord &&
+      ((prevRecord.b2FileId && prevRecord.b2FileId !== nextRecord.b2FileId) ||
+        (prevRecord.localFileName && prevRecord.localFileName !== nextRecord.localFileName))
+    ) {
+      void cleanupPreviousReleaseStorage(prevRecord);
+    }
+
+    return {
+      ...nextRecord,
+      downloadUrl: buildDownloadUrl(nextRecord),
+      fileAvailable: true,
+    };
+  }
+
+  const chunkDir = getChunkDir(params.uploadId);
+  const partPaths: string[] = [];
+  for (let i = 0; i < meta.totalChunks; i += 1) {
+    const partPath = path.resolve(chunkDir, `part_${String(i).padStart(5, '0')}.bin`);
+    if (!fs.existsSync(partPath)) {
+      throw new Error(`Missing upload chunk ${i + 1} of ${meta.totalChunks}. Please retry.`);
+    }
+    partPaths.push(partPath);
+  }
+
+  const assembledPath = path.resolve(RELEASES_TMP_DIR, `assembled_${meta.uploadId}.tmp`);
+  try {
+    const writeStream = fs.createWriteStream(assembledPath);
+    const streamError = new Promise<never>((_resolve, reject) => {
+      writeStream.on('error', reject);
+    });
+
+    for (const partPath of partPaths) {
+      await Promise.race([appendFileToStream(partPath, writeStream), streamError]);
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      writeStream.on('finish', resolve);
+      writeStream.on('error', reject);
+      writeStream.end();
+    });
+
+    const stat = fs.statSync(assembledPath);
+    if (stat.size !== meta.totalSize) {
+      throw new Error(
+        `Assembled file size mismatch (expected ${meta.totalSize} bytes, got ${stat.size} bytes).`
+      );
+    }
+
+    try {
+      fs.rmSync(chunkDir, { recursive: true, force: true });
+    } catch {
+      // Ignore cleanup errors
+    }
+
+    return await saveAppRelease({
+      platform: params.platform,
+      tempFilePath: assembledPath,
+      originalName: meta.fileName,
+      version: meta.version,
+      notes: meta.notes,
+      updatedBy: params.updatedBy ?? meta.updatedBy,
+    });
+  } catch (err) {
+    safeUnlinkTempFile(assembledPath);
+    throw err;
+  }
+}
+
+export async function abortAppReleaseChunkUpload(params: {
+  platform: AppReleasePlatform;
+  uploadId: string;
+  uploadToken?: string | null;
+}): Promise<void> {
+  try {
+    const plain = decryptServerEnvelope(params.uploadToken || '');
+    if (plain) {
+      const meta = JSON.parse(plain) as Partial<ChunkUploadSessionMeta>;
+      if (meta.storageMode === 'b2-large' && meta.b2FileId) {
+        await cancelB2LargeFile(meta.b2FileId);
+      }
+    }
+  } catch {
+    // Ignore invalid token cleanup
+  }
+  try {
+    const chunkDir = getChunkDir(params.uploadId);
+    if (fs.existsSync(chunkDir)) {
+      fs.rmSync(chunkDir, { recursive: true, force: true });
+    }
+  } catch {
+    // Ignore invalid ID or cleanup errors
+  }
 }
 
 export async function deleteAppRelease(platform: AppReleasePlatform): Promise<boolean> {

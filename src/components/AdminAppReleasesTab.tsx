@@ -47,74 +47,266 @@ function extractVersionFromFilename(fileName: string): string | null {
   return match ? match[1] : null;
 }
 
-function uploadReleaseWithProgress(params: {
-  platform: AppReleasePlatform;
-  file: File;
-  version: string;
-  notes: string;
-  onProgress: (state: UploadProgressState) => void;
-}): Promise<{ ok: boolean; release: AdminAppReleaseRecord; releases: ReleasesApiPayload['releases'] }> {
-  return new Promise((resolve, reject) => {
-    const form = new FormData();
-    form.append('version', params.version.trim());
-    form.append('notes', params.notes.trim());
-    form.append('file', params.file);
+const SINGLE_UPLOAD_MAX_BYTES = 6 * 1024 * 1024;
+const PARALLEL_CHUNK_UPLOADS = 4;
 
+async function computeBrowserSha256Hex(file: File): Promise<string> {
+  if (
+    typeof crypto === 'undefined' ||
+    !crypto.subtle ||
+    file.size > 150 * 1024 * 1024
+  ) {
+    return '';
+  }
+  try {
+    const buf = await file.arrayBuffer();
+    const digest = await crypto.subtle.digest('SHA-256', buf);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  } catch {
+    return '';
+  }
+}
+
+function uploadSingleChunkXhr(params: {
+  url: string;
+  uploadToken: string;
+  chunkBlob: Blob;
+  chunkIndex: number;
+  onChunkProgress: (loadedInChunk: number) => void;
+}): Promise<string> {
+  return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open('POST', `/api/khuljasimsim/releases/${params.platform}`, true);
+    xhr.open('POST', params.url, true);
     xhr.withCredentials = true;
     xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.setRequestHeader('X-Upload-Token', params.uploadToken);
     const token = getAdminToken();
     if (token) {
       xhr.setRequestHeader('Authorization', `Bearer ${token}`);
     }
 
     xhr.upload.onprogress = (evt) => {
-      if (evt.lengthComputable && evt.total > 0) {
-        const pct = Math.min(100, Math.round((evt.loaded / evt.total) * 100));
-        params.onProgress({
-          percent: pct,
-          loaded: evt.loaded,
-          total: evt.total,
-          phase: pct >= 100 ? 'processing' : 'uploading',
-        });
+      if (evt.lengthComputable) {
+        params.onChunkProgress(Math.min(params.chunkBlob.size, evt.loaded));
       }
     };
 
     xhr.onload = () => {
-      let parsed: {
-        error?: string;
-        ok?: boolean;
-        release?: AdminAppReleaseRecord;
-        releases?: ReleasesApiPayload['releases'];
-      } = {};
+      let parsed: { error?: string; ok?: boolean; partSha1?: string } = {};
       try {
         parsed = JSON.parse(xhr.responseText || '{}') as typeof parsed;
       } catch {
         // Ignore parse failure
       }
-
-      if (xhr.status >= 200 && xhr.status < 300 && parsed.ok && parsed.release && parsed.releases) {
-        resolve({
-          ok: true,
-          release: parsed.release,
-          releases: parsed.releases,
-        });
+      if (xhr.status >= 200 && xhr.status < 300 && parsed.ok && parsed.partSha1) {
+        params.onChunkProgress(params.chunkBlob.size);
+        resolve(parsed.partSha1);
       } else {
-        reject(new Error(parsed.error || `Upload failed (${xhr.status}).`));
+        reject(new Error(parsed.error || `Chunk ${params.chunkIndex + 1} failed (${xhr.status}).`));
       }
     };
 
-    xhr.onerror = () => {
-      reject(new Error('Network error while uploading installer file.'));
-    };
-
-    xhr.onabort = () => {
-      reject(new Error('Upload was cancelled.'));
-    };
-
-    xhr.send(form);
+    xhr.onerror = () => reject(new Error(`Network error uploading chunk ${params.chunkIndex + 1}.`));
+    xhr.onabort = () => reject(new Error('Upload was cancelled.'));
+    xhr.send(params.chunkBlob);
   });
+}
+
+async function uploadReleaseWithProgress(params: {
+  platform: AppReleasePlatform;
+  file: File;
+  version: string;
+  notes: string;
+  onProgress: (state: UploadProgressState) => void;
+}): Promise<{ ok: boolean; release: AdminAppReleaseRecord; releases: ReleasesApiPayload['releases'] }> {
+  if (params.file.size <= SINGLE_UPLOAD_MAX_BYTES) {
+    return new Promise((resolve, reject) => {
+      const form = new FormData();
+      form.append('version', params.version.trim());
+      form.append('notes', params.notes.trim());
+      form.append('file', params.file);
+
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', `/api/khuljasimsim/releases/${params.platform}`, true);
+      xhr.withCredentials = true;
+      xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+      const token = getAdminToken();
+      if (token) {
+        xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+      }
+
+      xhr.upload.onprogress = (evt) => {
+        if (evt.lengthComputable && evt.total > 0) {
+          const pct = Math.min(100, Math.round((evt.loaded / evt.total) * 100));
+          params.onProgress({
+            percent: pct,
+            loaded: evt.loaded,
+            total: evt.total,
+            phase: pct >= 100 ? 'processing' : 'uploading',
+          });
+        }
+      };
+
+      xhr.onload = () => {
+        let parsed: {
+          error?: string;
+          ok?: boolean;
+          release?: AdminAppReleaseRecord;
+          releases?: ReleasesApiPayload['releases'];
+        } = {};
+        try {
+          parsed = JSON.parse(xhr.responseText || '{}') as typeof parsed;
+        } catch {
+          // Ignore parse failure
+        }
+
+        if (xhr.status >= 200 && xhr.status < 300 && parsed.ok && parsed.release && parsed.releases) {
+          resolve({
+            ok: true,
+            release: parsed.release,
+            releases: parsed.releases,
+          });
+        } else {
+          reject(new Error(parsed.error || `Upload failed (${xhr.status}).`));
+        }
+      };
+
+      xhr.onerror = () => {
+        reject(new Error('Network error while uploading installer file.'));
+      };
+
+      xhr.onabort = () => {
+        reject(new Error('Upload was cancelled.'));
+      };
+
+      xhr.send(form);
+    });
+  }
+
+  const totalSize = params.file.size;
+  const totalChunks = Math.ceil(totalSize / SINGLE_UPLOAD_MAX_BYTES);
+
+  const [initRes, sha256Promise] = [
+    await adminApiRequest<{
+      ok: boolean;
+      uploadId: string;
+      uploadToken: string;
+      chunkSizeBytes: number;
+    }>(`/khuljasimsim/releases/${params.platform}/chunk/init`, {
+      method: 'POST',
+      body: JSON.stringify({
+        fileName: params.file.name,
+        totalSize,
+        totalChunks,
+        version: params.version.trim(),
+        notes: params.notes.trim(),
+      }),
+    }),
+    computeBrowserSha256Hex(params.file),
+  ];
+
+  const chunkSize = initRes.chunkSizeBytes || SINGLE_UPLOAD_MAX_BYTES;
+  const { uploadId, uploadToken } = initRes;
+  const loadedPerChunk = new Float64Array(totalChunks);
+  const partSha1s: string[] = new Array(totalChunks);
+
+  const emitProgress = () => {
+    let totalLoaded = 0;
+    for (let i = 0; i < totalChunks; i += 1) {
+      totalLoaded += loadedPerChunk[i];
+    }
+    const clamped = Math.min(totalSize, Math.round(totalLoaded));
+    const pct = Math.min(99, Math.round((clamped / totalSize) * 100));
+    params.onProgress({
+      percent: pct,
+      loaded: clamped,
+      total: totalSize,
+      phase: 'uploading',
+    });
+  };
+
+  try {
+    let nextChunkIndex = 0;
+    const workerCount = Math.min(PARALLEL_CHUNK_UPLOADS, totalChunks);
+
+    const runWorker = async () => {
+      while (true) {
+        const idx = nextChunkIndex;
+        nextChunkIndex += 1;
+        if (idx >= totalChunks) return;
+
+        const start = idx * chunkSize;
+        const end = Math.min(totalSize, start + chunkSize);
+        const chunkBlob = params.file.slice(start, end);
+
+        let lastErr: unknown;
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          try {
+            loadedPerChunk[idx] = 0;
+            const partSha1 = await uploadSingleChunkXhr({
+              url: `/api/khuljasimsim/releases/${params.platform}/chunk/${uploadId}/${idx}`,
+              uploadToken,
+              chunkBlob,
+              chunkIndex: idx,
+              onChunkProgress: (loadedInChunk) => {
+                loadedPerChunk[idx] = loadedInChunk;
+                emitProgress();
+              },
+            });
+            partSha1s[idx] = partSha1;
+            lastErr = null;
+            break;
+          } catch (err) {
+            lastErr = err;
+            loadedPerChunk[idx] = 0;
+            emitProgress();
+            if (attempt < 2) {
+              await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+            }
+          }
+        }
+        if (lastErr) {
+          throw lastErr;
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+
+    params.onProgress({
+      percent: 100,
+      loaded: totalSize,
+      total: totalSize,
+      phase: 'processing',
+    });
+
+    const sha256 = await sha256Promise;
+    const completed = await adminApiRequest<{
+      ok: boolean;
+      release: AdminAppReleaseRecord;
+      releases: ReleasesApiPayload['releases'];
+    }>(`/khuljasimsim/releases/${params.platform}/chunk/${uploadId}/complete`, {
+      method: 'POST',
+      body: JSON.stringify({
+        uploadToken,
+        partSha1s,
+        sha256,
+      }),
+    });
+
+    return completed;
+  } catch (err) {
+    void adminApiRequest(`/khuljasimsim/releases/${params.platform}/chunk/${uploadId}`, {
+      method: 'DELETE',
+      headers: {
+        'X-Upload-Token': uploadToken,
+      },
+    }).catch(() => {});
+    throw err;
+  }
 }
 
 export function AdminAppReleasesTab() {
@@ -489,7 +681,10 @@ export function AdminAppReleasesTab() {
                           type="file"
                           accept={ext}
                           disabled={isBusy}
-                          onChange={(e) => handleSelectFile(platform, e.target.files?.[0] || null)}
+                          onChange={(e) => {
+                            handleSelectFile(platform, e.target.files?.[0] || null);
+                            e.currentTarget.value = '';
+                          }}
                           className="hidden"
                         />
                       </label>

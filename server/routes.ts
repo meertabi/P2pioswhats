@@ -149,12 +149,16 @@ import {
 import { getGbrainHealth } from './gbrain.ts';
 import {
   RELEASES_TMP_DIR,
+  abortAppReleaseChunkUpload,
+  completeAppReleaseChunkUpload,
   deleteAppRelease,
   getAdminAppReleases,
   getPublicAppReleases,
+  initAppReleaseChunkUpload,
   normalizeReleasePlatform,
   safeUnlinkTempFile,
   saveAppRelease,
+  saveAppReleaseChunkPart,
   streamAppReleaseDownload,
 } from './appReleases.ts';
 
@@ -181,6 +185,11 @@ const uploadAppReleaseDisk = multer({
       cb(null, `release-${Date.now()}-${crypto.randomUUID().slice(0, 8)}.tmp`),
   }),
   limits: { fileSize: 300 * 1024 * 1024 },
+});
+
+const uploadReleaseChunkMemory = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 12 * 1024 * 1024 },
 });
 
 function buildPublicPlatformPayload() {
@@ -7156,6 +7165,164 @@ export function createApiRouter(): express.Router {
       }
     });
   });
+
+  router.post(
+    '/khuljasimsim/releases/:platform/chunk/init',
+    requireAdmin,
+    async (req: AuthedRequest, res) => {
+      const platform = normalizeReleasePlatform(req.params.platform || '');
+      if (!platform) {
+        res.status(400).json({ error: 'Invalid release platform. Expected android or desktop.' });
+        return;
+      }
+
+      try {
+        const body = (req.body || {}) as Record<string, unknown>;
+        const session = await initAppReleaseChunkUpload({
+          platform,
+          fileName: typeof body.fileName === 'string' ? body.fileName : '',
+          totalSize: Number(body.totalSize),
+          totalChunks: Number(body.totalChunks),
+          version: typeof body.version === 'string' ? body.version : '',
+          notes: typeof body.notes === 'string' ? body.notes : '',
+          updatedBy: req.adminEmail || null,
+        });
+        res.json({ ok: true, ...session });
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Unable to initialize chunked upload.',
+        });
+      }
+    }
+  );
+
+  router.post(
+    '/khuljasimsim/releases/:platform/chunk/:uploadId/complete',
+    requireAdmin,
+    async (req: AuthedRequest, res) => {
+      const platform = normalizeReleasePlatform(req.params.platform || '');
+      if (!platform) {
+        res.status(400).json({ error: 'Invalid release platform.' });
+        return;
+      }
+
+      try {
+        const body = (req.body || {}) as Record<string, unknown>;
+        const uploadToken =
+          typeof body.uploadToken === 'string'
+            ? body.uploadToken
+            : typeof req.headers['x-upload-token'] === 'string'
+              ? req.headers['x-upload-token']
+              : '';
+        const partSha1s = Array.isArray(body.partSha1s)
+          ? body.partSha1s.filter((s): s is string => typeof s === 'string')
+          : undefined;
+        const clientSha256 = typeof body.sha256 === 'string' ? body.sha256 : null;
+
+        const release = await completeAppReleaseChunkUpload({
+          platform,
+          uploadId: String(req.params.uploadId || ''),
+          uploadToken,
+          partSha1s,
+          clientSha256,
+          updatedBy: req.adminEmail || null,
+        });
+        broadcastPlatformUpdate();
+        res.json({
+          ok: true,
+          release,
+          releases: getAdminAppReleases(),
+        });
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Unable to finalize app installer release.',
+        });
+      }
+    }
+  );
+
+  router.post(
+    '/khuljasimsim/releases/:platform/chunk/:uploadId/:chunkIndex',
+    requireAdmin,
+    express.raw({ type: 'application/octet-stream', limit: '12mb' }),
+    async (req: AuthedRequest, res) => {
+      const platform = normalizeReleasePlatform(req.params.platform || '');
+      if (!platform) {
+        res.status(400).json({ error: 'Invalid release platform.' });
+        return;
+      }
+
+      const uploadToken =
+        typeof req.headers['x-upload-token'] === 'string' ? req.headers['x-upload-token'] : '';
+      const chunkIndex = Number.parseInt(String(req.params.chunkIndex || ''), 10);
+
+      if (Buffer.isBuffer(req.body)) {
+        try {
+          const result = await saveAppReleaseChunkPart({
+            platform,
+            uploadId: String(req.params.uploadId || ''),
+            uploadToken,
+            chunkIndex,
+            chunkBuffer: req.body,
+          });
+          res.json({ ok: true, chunkIndex, partSha1: result.partSha1 });
+        } catch (err) {
+          res.status(400).json({
+            error: err instanceof Error ? err.message : 'Failed to store upload chunk.',
+          });
+        }
+        return;
+      }
+
+      uploadReleaseChunkMemory.single('chunk')(req, res, async (uploadErr: unknown) => {
+        if (uploadErr) {
+          res.status(400).json({
+            error: uploadErr instanceof Error ? uploadErr.message : 'Failed to receive upload chunk.',
+          });
+          return;
+        }
+        if (!req.file?.buffer) {
+          res.status(400).json({ error: 'Missing chunk binary payload.' });
+          return;
+        }
+        try {
+          const fallbackToken =
+            uploadToken ||
+            (typeof (req.body as Record<string, unknown> | undefined)?.uploadToken === 'string'
+              ? String((req.body as Record<string, unknown>).uploadToken)
+              : '');
+          const result = await saveAppReleaseChunkPart({
+            platform,
+            uploadId: String(req.params.uploadId || ''),
+            uploadToken: fallbackToken,
+            chunkIndex,
+            chunkBuffer: req.file.buffer,
+          });
+          res.json({ ok: true, chunkIndex, partSha1: result.partSha1 });
+        } catch (err) {
+          res.status(400).json({
+            error: err instanceof Error ? err.message : 'Failed to store upload chunk.',
+          });
+        }
+      });
+    }
+  );
+
+  router.delete(
+    '/khuljasimsim/releases/:platform/chunk/:uploadId',
+    requireAdmin,
+    async (req: AuthedRequest, res) => {
+      const platform = normalizeReleasePlatform(req.params.platform || '') || 'desktop';
+      const uploadToken =
+        typeof req.headers['x-upload-token'] === 'string' ? req.headers['x-upload-token'] : '';
+      await abortAppReleaseChunkUpload({
+        platform,
+        uploadId: String(req.params.uploadId || ''),
+        uploadToken,
+      });
+      res.json({ ok: true });
+    }
+  );
 
   router.delete('/khuljasimsim/releases/:platform', requireAdmin, async (req: AuthedRequest, res) => {
     const platform = normalizeReleasePlatform(req.params.platform || '');
