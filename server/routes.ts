@@ -7155,6 +7155,77 @@ export function createApiRouter(): express.Router {
     }
   );
 
+  router.get('/khuljasimsim/apikeys', requireAdmin, (_req: AuthedRequest, res) => {
+    const keysDef = [
+      { key: 'GEMINI_API_KEY', label: 'Gemini API Key', category: 'translations', description: 'Google Gemini AI API key for Pro and Lite Pro translation engines.' },
+      { key: 'DEEPL_API_KEY', label: 'DeepL API Key', category: 'translations', description: 'DeepL Translate API key for Lite Max translation engine.' },
+      { key: 'GROQ_TRANSLATE_API_KEY', label: 'Spitze API Key (Groq 2nd)', category: 'translations', description: 'Dedicated Groq API key exclusively for the Spitze translation engine.' },
+      { key: 'A2AGENT_API_KEY', label: 'Bunny API Key (A2Agent DeepSeek)', category: 'translations', description: 'DeepSeek / A2Agent API key exclusively for the Bunny translation engine.' },
+      { key: 'KIRA_API_KEY', label: 'Poop API Key (Kira)', category: 'translations', description: 'Kira API key exclusively for the Poop (beta) translation engine.' },
+      { key: 'KIRA_API_URL', label: 'Poop API URL (Kira)', category: 'translations', description: 'Kira endpoint base URL for the Poop translation engine.' },
+      { key: 'METERED_API_KEY', label: 'Metered API Key', category: 'calling', description: 'Metered TURN relay API key for voice calls.' },
+      { key: 'METERED_SECRET_KEY', label: 'Metered Secret Key', category: 'calling', description: 'Metered TURN usage monitoring and quota enforcement secret key.' },
+      { key: 'METERED_APP_NAME', label: 'Metered App Subdomain', category: 'calling', description: 'Metered app name or host subdomain (*.metered.live).' },
+      { key: 'METERED_REALTIME_SECRET_KEY', label: 'Metered Realtime Secret Key', category: 'realtime', description: 'Secondary real-time messaging secret key.' },
+      { key: 'METERED_REALTIME_SK_ID', label: 'Metered Realtime SK ID', category: 'realtime', description: 'Metered Realtime key ID.' },
+      { key: 'METERED_REALTIME_SK_SECRET', label: 'Metered Realtime SK Secret', category: 'realtime', description: 'Metered Realtime key secret.' },
+      { key: 'B2_APPLICATION_KEY_ID', label: 'Backblaze B2 Key ID', category: 'storage', description: 'Backblaze B2 cloud storage application key ID.' },
+      { key: 'B2_APPLICATION_KEY', label: 'Backblaze B2 Master Key', category: 'storage', description: 'Backblaze B2 application master key.' },
+      { key: 'B2_BUCKET_ID', label: 'Backblaze B2 Bucket ID', category: 'storage', description: 'Target B2 bucket identifier.' },
+      { key: 'B2_BUCKET_NAME', label: 'Backblaze B2 Bucket Name', category: 'storage', description: 'Target B2 bucket name.' },
+      { key: 'GROQ_API_KEY', label: 'Miko AI Companion API Key', category: 'ai', description: 'Groq Cloud API key for Miko AI assistant responses.' },
+      { key: 'GBRAIN_URL', label: 'GBrain Long-Term Memory URL', category: 'ai', description: 'GBrain vector memory endpoint for Miko AI.' },
+      { key: 'GBRAIN_TOKEN', label: 'GBrain Memory Bearer Token', category: 'ai', description: 'Authentication token for GBrain memory.' },
+      { key: 'FIREBASE_FCM_SERVICE_ACCOUNT', label: 'Firebase FCM Service Account JSON', category: 'general', description: 'Service account private key JSON for Android push notifications.' },
+      { key: 'VAPID_PUBLIC_KEY', label: 'Web Push VAPID Public Key', category: 'general', description: 'Public VAPID key for web push notifications.' },
+      { key: 'VAPID_PRIVATE_KEY', label: 'Web Push VAPID Private Key', category: 'general', description: 'Private VAPID key for web push notifications.' },
+    ];
+
+    const keys = keysDef.map((def) => {
+      const val = process.env[def.key] || '';
+      return {
+        ...def,
+        value: val,
+        configured: Boolean(val.trim()),
+      };
+    });
+
+    res.json({ keys });
+  });
+
+  router.put('/khuljasimsim/apikeys', requireAdmin, (req: AuthedRequest, res) => {
+    const { key, value } = (req.body || {}) as { key?: unknown; value?: unknown };
+    if (typeof key !== 'string' || !key.trim()) {
+      res.status(400).json({ error: 'API key name is required.' });
+      return;
+    }
+    const keyName = key.trim();
+    const allowedKeys = new Set([
+      'GEMINI_API_KEY', 'DEEPL_API_KEY', 'GROQ_TRANSLATE_API_KEY', 'A2AGENT_API_KEY',
+      'KIRA_API_KEY', 'KIRA_API_URL', 'METERED_API_KEY', 'METERED_SECRET_KEY',
+      'METERED_APP_NAME', 'METERED_REALTIME_SECRET_KEY', 'METERED_REALTIME_SK_ID',
+      'METERED_REALTIME_SK_SECRET', 'B2_APPLICATION_KEY_ID', 'B2_APPLICATION_KEY',
+      'B2_BUCKET_ID', 'B2_BUCKET_NAME', 'GROQ_API_KEY', 'GBRAIN_URL', 'GBRAIN_TOKEN',
+      'FIREBASE_FCM_SERVICE_ACCOUNT', 'VAPID_PUBLIC_KEY', 'VAPID_PRIVATE_KEY'
+    ]);
+
+    if (!allowedKeys.has(keyName)) {
+      res.status(400).json({ error: 'Unsupported or disallowed platform key.' });
+      return;
+    }
+
+    const valStr = typeof value === 'string' ? value.trim() : '';
+    process.env[keyName] = valStr;
+
+    // Also persist into runtime platform_settings or env file representation if needed
+    const nowIso = new Date().toISOString();
+    db.prepare(
+      'INSERT INTO platform_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+    ).run(`app_secret_${keyName}`, valStr, nowIso);
+
+    res.json({ ok: true, key: keyName });
+  });
+
   router.delete('/khuljasimsim/exclusives/:id', requireAdmin, (req: AuthedRequest, res) => {
     const deleted = deleteExclusiveEmojiAdmin(String(req.params.id));
     if (!deleted) {

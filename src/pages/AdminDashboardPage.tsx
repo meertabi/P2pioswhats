@@ -46,6 +46,7 @@ import { formatFileSize } from '../lib/validation.ts';
 import { AdminAppReleasesTab } from '../components/AdminAppReleasesTab.tsx';
 import { AdminExclusivesTab } from '../components/AdminExclusivesTab.tsx';
 import { AdminTranslateCodesTab } from '../components/AdminTranslateCodesTab.tsx';
+import { AdminApiKeysTab } from '../components/AdminApiKeysTab.tsx';
 import { Avatar } from '../components/Avatar.tsx';
 import { BrandLogo } from '../components/BrandLogo.tsx';
 import { ConfirmDialog } from '../components/ConfirmDialog.tsx';
@@ -365,7 +366,18 @@ const SETTINGS_TOGGLE_GROUPS: { title: string; subtitle: string; items: ToggleGr
   },
 ];
 
-type AdminTab = 'overview' | 'users' | 'storage' | 'calling' | 'realtime' | 'exclusives' | 'translate' | 'releases' | 'reports' | 'settings';
+type AdminTab =
+  | 'overview'
+  | 'users'
+  | 'storage'
+  | 'calling'
+  | 'realtime'
+  | 'exclusives'
+  | 'translate'
+  | 'apikeys'
+  | 'releases'
+  | 'reports'
+  | 'settings';
 
 export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
   const { showToast } = useToast();
@@ -1064,6 +1076,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                 { id: 'realtime', label: 'Realtime Messaging', icon: Wifi },
                 { id: 'exclusives', label: 'P2P Exclusives', icon: Sparkles },
                 { id: 'translate', label: 'AI Translate Codes', icon: BookOpen },
+                { id: 'apikeys', label: 'API Keys & Secrets', icon: KeyRound },
                 { id: 'releases', label: 'App Releases', icon: Download },
                 { id: 'reports', label: 'Reports', icon: Flag },
                 { id: 'settings', label: 'Platform Settings', icon: Settings },
@@ -1091,6 +1104,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
 
         {tab === 'exclusives' && <AdminExclusivesTab />}
         {tab === 'translate' && <AdminTranslateCodesTab />}
+        {tab === 'apikeys' && <AdminApiKeysTab />}
         {tab === 'releases' && <AdminAppReleasesTab />}
 
         {loadingData && !overview ? (
