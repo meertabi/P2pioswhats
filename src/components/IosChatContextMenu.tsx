@@ -20,6 +20,7 @@ import {
 import type { ConversationSummary } from '../types/index.ts';
 import { formatChatTimestamp } from '../lib/validation.ts';
 import { Avatar } from './Avatar.tsx';
+import { formatLinkDisplayText } from './RichEmojiText.tsx';
 import { VerifiedBadge } from './VerifiedBadge.tsx';
 
 interface IosChatContextMenuProps {
@@ -122,10 +123,11 @@ export function IosChatContextMenu({
                     ? 'Locked chat'
                     : conversation.lastMessage?.deletedForEveryone
                       ? 'This message was deleted'
-                      : conversation.lastMessage?.previewText ||
-                        (conversation.isSelfChat
+                      : conversation.lastMessage?.previewText
+                        ? formatLinkDisplayText(conversation.lastMessage.previewText)
+                        : conversation.isSelfChat
                           ? 'Saved notes & encrypted files'
-                          : `@${conversation.peer.username}`)}
+                          : `@${conversation.peer.username}`}
                 </p>
               </div>
             </div>

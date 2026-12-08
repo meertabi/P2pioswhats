@@ -113,6 +113,7 @@ import {
   getVapidPublicKey,
   notifyUserCallStatusPush,
   notifyUserIncomingCallPush,
+  notifyUserMessageUpdatePush,
   notifyUserNewMessagePush,
   upsertPushSubscription,
 } from './push.ts';
@@ -3087,21 +3088,38 @@ export function createApiRouter(): express.Router {
     const rawLimit = Number(req.query.limit);
     const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(100, Math.floor(rawLimit)) : 40;
     const before = typeof req.query.before === 'string' && req.query.before.trim() ? req.query.before.trim() : null;
+    const after = typeof req.query.after === 'string' && req.query.after.trim() ? req.query.after.trim() : null;
+    const useAfterCursor = Boolean(after && !before);
 
     const rows = db
       .prepare(
-        `SELECT m.*, a.id AS att_id, a.encrypted_meta, a.encrypted_meta_iv,
-                a.mime_category, a.file_size_bytes, a.sha256_ciphertext
-         FROM messages m
-         LEFT JOIN attachments a ON a.message_id = m.id
-         WHERE m.conversation_id = ?
-           AND (m.expires_at IS NULL OR m.expires_at > ?)
-           AND (? IS NULL OR m.created_at > ?)
-           AND (? IS NULL OR m.created_at < ?)
-         ORDER BY m.created_at DESC
-         LIMIT ?`
+        useAfterCursor
+          ? `SELECT m.*, a.id AS att_id, a.encrypted_meta, a.encrypted_meta_iv,
+                    a.mime_category, a.file_size_bytes, a.sha256_ciphertext
+             FROM messages m
+             LEFT JOIN attachments a ON a.message_id = m.id
+             WHERE m.conversation_id = ?
+               AND (m.expires_at IS NULL OR m.expires_at > ?)
+               AND (? IS NULL OR m.created_at > ?)
+               AND m.created_at > ?
+             ORDER BY m.created_at ASC
+             LIMIT ?`
+          : `SELECT m.*, a.id AS att_id, a.encrypted_meta, a.encrypted_meta_iv,
+                    a.mime_category, a.file_size_bytes, a.sha256_ciphertext
+             FROM messages m
+             LEFT JOIN attachments a ON a.message_id = m.id
+             WHERE m.conversation_id = ?
+               AND (m.expires_at IS NULL OR m.expires_at > ?)
+               AND (? IS NULL OR m.created_at > ?)
+               AND (? IS NULL OR m.created_at < ?)
+             ORDER BY m.created_at DESC
+             LIMIT ?`
       )
-      .all(convId, nowIso, cutoffAt, cutoffAt, before, before, limit * 3 + 20) as {
+      .all(
+        ...(useAfterCursor
+          ? [convId, nowIso, cutoffAt, cutoffAt, after, limit * 3 + 20]
+          : [convId, nowIso, cutoffAt, cutoffAt, before, before, limit * 3 + 20])
+      ) as {
       id: string;
       conversation_id: string;
       sender_id: string;
@@ -3133,8 +3151,9 @@ export function createApiRouter(): express.Router {
       return !deletedBy.includes(req.userId!);
     });
 
-    const hasMoreOlder = filtered.length > limit;
-    const pageRows = filtered.slice(0, limit).reverse();
+    const hasMoreOlder = useAfterCursor ? false : filtered.length > limit;
+    const hasMoreNewer = useAfterCursor ? filtered.length > limit : false;
+    const pageRows = useAfterCursor ? filtered.slice(0, limit) : filtered.slice(0, limit).reverse();
     const reactionsMap = getMessageReactionsMap(pageRows.map((r) => r.id));
 
     const visible = pageRows.map((r) => ({
@@ -3172,6 +3191,10 @@ export function createApiRouter(): express.Router {
           : null,
     }));
 
+    if (useAfterCursor) {
+      res.json({ messages: visible, hasMoreOlder: false, hasMoreNewer });
+      return;
+    }
     res.json({ messages: visible, hasMoreOlder });
   });
 
@@ -3377,6 +3400,9 @@ export function createApiRouter(): express.Router {
               conversationId: convId,
               messageId: msgId,
               isFile: false,
+              ciphertext,
+              iv,
+              senderPublicKey: senderPublicKey as Record<string, unknown>,
               createdAt: now,
             }).catch(() => {});
           }
@@ -3478,6 +3504,13 @@ export function createApiRouter(): express.Router {
 
     if (peer) {
       sendToUser(peer.user_id, 'message:edit', editPayload);
+      void notifyUserMessageUpdatePush({
+        recipientId: peer.user_id,
+        senderId: req.userId!,
+        conversationId: msg.conversation_id,
+        messageId: msg.id,
+        updatedAt: editedAt,
+      }).catch(() => {});
     }
     sendToUser(req.userId!, 'message:edit', editPayload);
 
@@ -3668,6 +3701,14 @@ export function createApiRouter(): express.Router {
           scope: 'everyone',
           deletedBy: req.userId!,
         });
+        if (m.user_id !== req.userId!) {
+          void notifyUserMessageUpdatePush({
+            recipientId: m.user_id,
+            senderId: req.userId!,
+            conversationId: msg.conversation_id,
+            messageId: msg.id,
+          }).catch(() => {});
+        }
       }
 
       res.json({ ok: true, scope: 'everyone' });

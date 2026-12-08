@@ -815,6 +815,7 @@ export function MessageBubble({
                     <RichEmojiText
                       text={repliedMessage.plaintext || 'Encrypted message'}
                       size="sm"
+                      plainLinks
                     />
                   )}
             </div>

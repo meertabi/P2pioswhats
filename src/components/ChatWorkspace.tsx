@@ -3503,6 +3503,7 @@ export function ChatWorkspace({
                       <RichEmojiText
                         text={conv.lastMessage.previewText || 'Encrypted message'}
                         size="sm"
+                        plainLinks
                       />
                     </span>
                   </>
@@ -4444,6 +4445,7 @@ export function ChatWorkspace({
                                         text={hit.snippet}
                                         highlightQuery={convSearch}
                                         size="sm"
+                                        plainLinks
                                       />
                                     </p>
                                   </div>
@@ -5339,7 +5341,7 @@ export function ChatWorkspace({
                               ? 'This message was deleted'
                               : replyTo.attachment
                                 ? replyTo.attachment.decryptedMeta?.fileName || 'Attachment'
-                                : <RichEmojiText text={replyTo.plaintext || 'Message'} size="sm" />}
+                                : <RichEmojiText text={replyTo.plaintext || 'Message'} size="sm" plainLinks />}
                           </p>
                         </div>
                         <button

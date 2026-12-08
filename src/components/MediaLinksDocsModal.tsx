@@ -20,6 +20,7 @@ import {
   removeCachedEncryptedMediaBuffer,
 } from '../lib/offlineStore.ts';
 import { classifyMediaCategory, formatFileSize } from '../lib/validation.ts';
+import { formatLinkDisplayText, parseLinkSegments } from './RichEmojiText.tsx';
 
 function collectCandidateKeys(...keys: Array<JsonWebKey | null | undefined>): JsonWebKey[] {
   const seen = new Set<string>();
@@ -99,24 +100,11 @@ interface MediaLinksDocsModalProps {
 interface DecryptedLinkEntry {
   id: string;
   url: string;
+  label: string;
+  isLabeled: boolean;
   host: string;
   snippet: string;
   createdAt: string;
-}
-
-const URL_REGEX = /(https?:\/\/[^\s<>"'`]+)/gi;
-
-function validateHttpUrl(raw: string): string | null {
-  try {
-    const trimmed = raw.replace(/[),.!?;:]+$/, '');
-    const parsed = new URL(trimmed);
-    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-      return parsed.toString();
-    }
-    return null;
-  } catch {
-    return null;
-  }
 }
 
 export function MediaLinksDocsModal({
@@ -177,25 +165,27 @@ export function MediaLinksDocsModal({
       }
 
       if (m.plaintext) {
-        const matches = m.plaintext.match(URL_REGEX);
-        if (matches) {
-          const seen = new Set<string>();
-          for (const raw of matches) {
-            const safeUrl = validateHttpUrl(raw);
-            if (!safeUrl || seen.has(safeUrl)) continue;
-            seen.add(safeUrl);
-            try {
-              const host = new URL(safeUrl).hostname;
-              links.push({
-                id: `${m.id}:${safeUrl}`,
-                url: safeUrl,
-                host,
-                snippet: m.plaintext.slice(0, 140),
-                createdAt: m.createdAt,
-              });
-            } catch {
-              // Ignore malformed
-            }
+        const segments = parseLinkSegments(m.plaintext);
+        const seen = new Set<string>();
+        const cleanSnippet = formatLinkDisplayText(m.plaintext).slice(0, 140);
+        for (const seg of segments) {
+          if (seg.type !== 'link') continue;
+          const safeUrl = seg.href;
+          if (!safeUrl || seen.has(safeUrl)) continue;
+          seen.add(safeUrl);
+          try {
+            const host = safeUrl.startsWith('/') ? window.location.hostname : new URL(safeUrl).hostname;
+            links.push({
+              id: `${m.id}:${safeUrl}`,
+              url: safeUrl,
+              label: seg.label,
+              isLabeled: seg.isLabeled,
+              host,
+              snippet: cleanSnippet,
+              createdAt: m.createdAt,
+            });
+          } catch {
+            // Ignore malformed
           }
         }
       }
@@ -629,12 +619,18 @@ export function MediaLinksDocsModal({
                           <p className="text-xs font-semibold text-[#00A884] truncate">
                             {item.host}
                           </p>
-                          <p className="text-xs text-slate-800 dark:text-slate-100 break-all">
-                            {item.url}
+                          <p
+                            className={`text-xs text-slate-800 dark:text-slate-100 ${
+                              item.isLabeled ? 'font-medium break-words' : 'break-all'
+                            }`}
+                          >
+                            {item.label}
                           </p>
-                          <p className="text-[11px] text-slate-500 dark:text-slate-400 line-clamp-2">
-                            {item.snippet}
-                          </p>
+                          {item.snippet && item.snippet !== item.label && (
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400 line-clamp-2">
+                              {item.snippet}
+                            </p>
+                          )}
                         </div>
                         <ExternalLink className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
                       </div>

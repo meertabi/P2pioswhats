@@ -17,7 +17,7 @@ export interface VapidKeyConfig {
 }
 
 export interface PushNotificationPayload {
-  type: 'message' | 'incoming_call' | 'missed_call' | 'call_cancelled';
+  type: 'message' | 'message_update' | 'incoming_call' | 'missed_call' | 'call_cancelled';
   title?: string;
   body?: string;
   tag: string;
@@ -28,6 +28,10 @@ export interface PushNotificationPayload {
   senderName?: string;
   isFile?: boolean;
   mimeCategory?: 'image' | 'document' | null;
+  ciphertext?: string;
+  iv?: string;
+  senderPublicKey?: string;
+  silent?: boolean;
   callId?: string;
   callerId?: string;
   callerName?: string;
@@ -202,22 +206,26 @@ export async function sendPushNotificationToUser(
     ttlSeconds?: number;
     urgency?: 'very-low' | 'low' | 'normal' | 'high';
     topic?: string;
+    fcmOnly?: boolean;
   }
 ): Promise<{ sent: number; removed: number }> {
-  const rows = db
-    .prepare('SELECT id, endpoint, p256dh, auth, user_agent, device_id FROM push_subscriptions WHERE user_id = ?')
-    .all(userId) as {
-    id: string;
-    endpoint: string;
-    p256dh: string;
-    auth: string;
-    user_agent: string;
-    device_id: string | null;
-  }[];
+  const skipWebPush = Boolean(opts?.fcmOnly || payload.silent || payload.type === 'message_update');
+  const rows = skipWebPush
+    ? []
+    : (db
+        .prepare('SELECT id, endpoint, p256dh, auth, user_agent, device_id FROM push_subscriptions WHERE user_id = ?')
+        .all(userId) as {
+        id: string;
+        endpoint: string;
+        p256dh: string;
+        auth: string;
+        user_agent: string;
+        device_id: string | null;
+      }[]);
 
   // Deduplicate: skip Web Push on devices that already registered a native Android FCM token
-  const fcmDeviceIds = getFcmDeviceIdsForUser(userId);
-  const userHasFcm = fcmDeviceIds.size > 0 || hasActiveFcmTokensForUser(userId);
+  const fcmDeviceIds = skipWebPush ? new Set<string>() : getFcmDeviceIdsForUser(userId);
+  const userHasFcm = !skipWebPush && (fcmDeviceIds.size > 0 || hasActiveFcmTokensForUser(userId));
   const webPushRows = rows.filter((sub) => {
     if (sub.device_id && fcmDeviceIds.has(sub.device_id)) {
       return false;
@@ -229,12 +237,20 @@ export async function sendPushNotificationToUser(
   });
 
   const webPushPromise = (async () => {
-    if (webPushRows.length === 0) return { sent: 0, removed: 0 };
+    if (skipWebPush || webPushRows.length === 0) return { sent: 0, removed: 0 };
 
     // Ensure VAPID details are configured before sending
     getVapidConfig();
 
-    const bodyStr = JSON.stringify(payload);
+    // Never include ciphertext, iv, senderPublicKey, or silent flags in browser Web Push payloads
+    const {
+      ciphertext: _ciphertext,
+      iv: _iv,
+      senderPublicKey: _senderPublicKey,
+      silent: _silent,
+      ...webPushPayload
+    } = payload;
+    const bodyStr = JSON.stringify(webPushPayload);
     const topic = sanitizeTopic(opts?.topic);
     const sendOptions: webpush.RequestOptions = {
       TTL: opts?.ttlSeconds ?? 86400,
@@ -347,11 +363,48 @@ export async function notifyUserNewMessagePush(params: {
   messageId: string;
   isFile: boolean;
   mimeCategory?: 'image' | 'document' | null;
+  ciphertext?: string;
+  iv?: string;
+  senderPublicKey?: object | string;
   createdAt: string;
 }): Promise<void> {
   if (!params.recipientId || params.recipientId === params.senderId) return;
   if (isBlockedBetween(params.senderId, params.recipientId)) return;
-  if (isConversationMutedForUser(params.recipientId, params.conversationId)) return;
+
+  const muted = isConversationMutedForUser(params.recipientId, params.conversationId);
+  const senderKeyJson =
+    typeof params.senderPublicKey === 'string'
+      ? params.senderPublicKey
+      : params.senderPublicKey
+        ? JSON.stringify(params.senderPublicKey)
+        : undefined;
+
+  if (muted) {
+    await sendPushNotificationToUser(
+      params.recipientId,
+      {
+        type: 'message',
+        tag: `p2p-conv-${params.conversationId}`,
+        url: `/chats/${params.conversationId}`,
+        conversationId: params.conversationId,
+        messageId: params.messageId,
+        senderId: params.senderId,
+        isFile: params.isFile,
+        mimeCategory: params.mimeCategory ?? null,
+        ciphertext: params.ciphertext,
+        iv: params.iv,
+        senderPublicKey: senderKeyJson,
+        silent: true,
+        createdAt: params.createdAt,
+      },
+      {
+        ttlSeconds: 86400,
+        urgency: 'high',
+        fcmOnly: true,
+      }
+    );
+    return;
+  }
 
   const senderName = getSenderDisplayName(params.senderId);
   const body = params.isFile
@@ -374,11 +427,42 @@ export async function notifyUserNewMessagePush(params: {
       senderName,
       isFile: params.isFile,
       mimeCategory: params.mimeCategory ?? null,
+      ciphertext: params.ciphertext,
+      iv: params.iv,
+      senderPublicKey: senderKeyJson,
       createdAt: params.createdAt,
     },
     {
       ttlSeconds: 86400,
       urgency: 'high',
+    }
+  );
+}
+
+export async function notifyUserMessageUpdatePush(params: {
+  recipientId: string;
+  senderId: string;
+  conversationId: string;
+  messageId: string;
+  updatedAt?: string;
+}): Promise<void> {
+  if (!params.recipientId || params.recipientId === params.senderId) return;
+  if (isBlockedBetween(params.senderId, params.recipientId)) return;
+
+  await sendPushNotificationToUser(
+    params.recipientId,
+    {
+      type: 'message_update',
+      tag: `p2p-conv-${params.conversationId}`,
+      conversationId: params.conversationId,
+      messageId: params.messageId,
+      silent: true,
+      createdAt: params.updatedAt || new Date().toISOString(),
+    },
+    {
+      ttlSeconds: 86400,
+      urgency: 'high',
+      fcmOnly: true,
     }
   );
 }

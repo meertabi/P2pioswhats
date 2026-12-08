@@ -340,7 +340,7 @@ export function getUserFcmRegistrationStatus(
   };
 }
 
-function buildFcmDataPayload(payload: PushNotificationPayload): Record<string, string> {
+export function buildFcmDataPayload(payload: PushNotificationPayload): Record<string, string> {
   const eventId = payload.messageId || payload.callId || payload.tag || crypto.randomUUID();
   const data: Record<string, string> = {
     type: payload.type,
@@ -364,6 +364,15 @@ function buildFcmDataPayload(payload: PushNotificationPayload): Record<string, s
   if (payload.callerUsername) data.callerUsername = payload.callerUsername.slice(0, 64);
   if (payload.callerAvatarUrl) data.callerAvatarUrl = payload.callerAvatarUrl.slice(0, 512);
   if (payload.status) data.status = payload.status;
+
+  if (payload.ciphertext && payload.iv && payload.ciphertext.length <= 2800) {
+    data.ciphertext = payload.ciphertext;
+    data.iv = payload.iv;
+    if (payload.senderPublicKey && payload.senderPublicKey.length <= 600) {
+      data.senderPublicKey = payload.senderPublicKey;
+    }
+  }
+  if (payload.silent) data.silent = 'true';
 
   return data;
 }

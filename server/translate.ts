@@ -324,10 +324,17 @@ export function formatSavedBookLinkMessage(params: {
   const cleanTitle = (params.bookTitle || 'Translated Book')
     .replace(/\.epub$/i, '')
     .replace(/[\r\n]+/g, ' ')
+    .replace(/\[/g, '(')
+    .replace(/\]/g, ')')
+    .replace(/🔗/g, '')
     .trim();
   const baseOrigin = (params.origin ?? getSavedPublicOrigin()).trim().replace(/\/+$/, '');
-  const fullUrl = baseOrigin ? `${baseOrigin}${params.downloadPath}` : params.downloadPath;
-  return `${fullUrl} (${cleanTitle || 'Translated Book'})`;
+  const fullUrl = /^https?:\/\//i.test(params.downloadPath)
+    ? params.downloadPath
+    : baseOrigin
+      ? `${baseOrigin}${params.downloadPath}`
+      : params.downloadPath;
+  return `[${cleanTitle || 'Translated Book'} 🔗](${fullUrl})`;
 }
 
 async function getAuthenticatedUserId(req: Request): Promise<string | null> {
