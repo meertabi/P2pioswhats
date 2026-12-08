@@ -17,6 +17,7 @@ import {
   uploadFileToB2,
 } from './b2.ts';
 import { deletePlatformSettingFromCloud, persistPlatformSettingsToCloud } from './cloudSync.ts';
+import { setLengthIfSmall } from './httpLimits.ts';
 
 export type AppReleasePlatform = 'android' | 'desktop';
 
@@ -829,8 +830,8 @@ export async function streamAppReleaseDownload(
       res.setHeader('Cache-Control', 'private, no-store');
       res.setHeader('Accept-Ranges', 'bytes');
       res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
-      const contentLen = b2Res.headers.get('content-length');
-      if (contentLen) res.setHeader('Content-Length', contentLen);
+      setLengthIfSmall(res, b2Res.headers.get('content-length'));
+      res.setHeader('X-File-Size', String(record.sizeBytes));
       const contentRange = b2Res.headers.get('content-range');
       if (contentRange) res.setHeader('Content-Range', contentRange);
 
@@ -884,7 +885,7 @@ export async function streamAppReleaseDownload(
       if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && start <= end && start < totalSize) {
         res.status(206);
         res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
-        res.setHeader('Content-Length', String(end - start + 1));
+        setLengthIfSmall(res, end - start + 1);
         const stream = fs.createReadStream(resolved, { start, end });
         res.on('close', () => stream.destroy());
         stream.pipe(res);
@@ -896,7 +897,8 @@ export async function streamAppReleaseDownload(
   }
 
   res.status(200);
-  res.setHeader('Content-Length', String(totalSize));
+  setLengthIfSmall(res, totalSize);
+  res.setHeader('X-File-Size', String(totalSize));
   const stream = fs.createReadStream(resolved);
   res.on('close', () => stream.destroy());
   stream.pipe(res);

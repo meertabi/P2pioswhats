@@ -22,6 +22,7 @@ import {
   isB2Configured,
   uploadBufferToB2,
 } from './b2.ts';
+import { sendBufferWithoutLargeLength, streamFileWithoutLargeLength } from './httpLimits.ts';
 import { sendPushNotificationToUser } from './push.ts';
 import { rememberFactDirect } from './gbrain.ts';
 import { saveMessageToUserSelfChat } from './savedMessages.ts';
@@ -4074,8 +4075,7 @@ export function createTranslateRouter(): express.Router {
       const stat = fs.statSync(outPath);
       res.setHeader('Content-Type', 'application/epub+zip');
       res.setHeader('Content-Disposition', `attachment; filename="${outName}"`);
-      res.setHeader('Content-Length', String(stat.size));
-      res.sendFile(outPath);
+      streamFileWithoutLargeLength(res, outPath, { size: stat.size, includeFileSizeHeader: true });
       return;
     }
 
@@ -4090,8 +4090,7 @@ export function createTranslateRouter(): express.Router {
         const stat = fs.statSync(outPath);
         res.setHeader('Content-Type', 'application/epub+zip');
         res.setHeader('Content-Disposition', `attachment; filename="${outName}"`);
-        res.setHeader('Content-Length', String(stat.size));
-        res.sendFile(outPath);
+        streamFileWithoutLargeLength(res, outPath, { size: stat.size, includeFileSizeHeader: true });
         return;
       }
     }
@@ -4105,8 +4104,7 @@ export function createTranslateRouter(): express.Router {
           const buf = Buffer.from(arrayBuf);
           res.setHeader('Content-Type', 'application/epub+zip');
           res.setHeader('Content-Disposition', `attachment; filename="${outName}"`);
-          res.setHeader('Content-Length', String(buf.length));
-          res.send(buf);
+          sendBufferWithoutLargeLength(res, buf);
           return;
         }
       } catch (b2Err) {
@@ -4138,8 +4136,7 @@ export function createTranslateRouter(): express.Router {
 
       res.setHeader('Content-Type', 'application/epub+zip');
       res.setHeader('Content-Disposition', `attachment; filename="${outName}"`);
-      res.setHeader('Content-Length', String(epubBuffer.length));
-      res.send(epubBuffer);
+      sendBufferWithoutLargeLength(res, epubBuffer);
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Unable to assemble translated EPUB.',

@@ -161,6 +161,7 @@ import {
   saveAppReleaseChunkPart,
   streamAppReleaseDownload,
 } from './appReleases.ts';
+import { setLengthIfSmall, streamFileWithoutLargeLength } from './httpLimits.ts';
 
 
 const uploadAvatarMemory = multer({
@@ -5829,8 +5830,9 @@ export function createApiRouter(): express.Router {
         res.setHeader('X-Content-Type-Options', 'nosniff');
         res.setHeader('Cache-Control', 'private, no-store');
         res.setHeader('Content-Disposition', 'attachment; filename="encrypted.bin"');
-        const contentLen = b2Res.headers.get('content-length');
-        if (contentLen) res.setHeader('Content-Length', contentLen);
+        const b2Len = b2Res.headers.get('content-length');
+        setLengthIfSmall(res, b2Len);
+        if (b2Len) res.setHeader('X-File-Size', b2Len);
         const contentRange = b2Res.headers.get('content-range');
         if (contentRange) res.setHeader('Content-Range', contentRange);
 
@@ -5861,7 +5863,7 @@ export function createApiRouter(): express.Router {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('Content-Disposition', 'attachment; filename="encrypted.bin"');
-    res.sendFile(resolved);
+    streamFileWithoutLargeLength(res, resolved, { includeFileSizeHeader: true });
   });
 
   // ============================================================================

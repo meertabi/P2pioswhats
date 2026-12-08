@@ -126,7 +126,7 @@ export async function apiDownloadBufferWithProgress(
     throw new ApiError(errMsg, res.status);
   }
 
-  const contentLenHeader = res.headers.get('Content-Length');
+  const contentLenHeader = res.headers.get('Content-Length') || res.headers.get('X-File-Size');
   const parsedTotal = contentLenHeader ? Number.parseInt(contentLenHeader, 10) : NaN;
   const total = Number.isFinite(parsedTotal) && parsedTotal > 0 ? parsedTotal : null;
 
