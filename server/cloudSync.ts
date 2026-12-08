@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { and, eq, inArray, isNull, ne, or, sql } from 'drizzle-orm';
-import { AVATARS_DIR, EXCLUSIVES_DIR, db } from './db.ts';
+import { AVATARS_DIR, DATA_DIR, EXCLUSIVES_DIR, db } from './db.ts';
 import { pgDb, isCloudSqlConfigured } from '../src/db/index.ts';
 import {
   adminCredentials,
@@ -21,6 +21,11 @@ import {
   profiles,
   pushSubscriptions,
   storageErrors,
+  translateAccessCodes,
+  translateFreeCooldowns,
+  translateJobFiles,
+  translateJobs,
+  translatePoopDailyClaims,
   userConversationPrefs,
   userDevices,
   userInvites,
@@ -142,17 +147,46 @@ export async function ensureCloudSqlHydrated(forceMerge = false): Promise<void> 
         const localDeviceCount = Number(
           (db.prepare('SELECT COUNT(*) AS cnt FROM user_devices').get() as { cnt: number })?.cnt || 0
         );
+        const localTranslateJobsCount = Number(
+          (db.prepare('SELECT COUNT(*) AS cnt FROM translate_jobs').get() as { cnt: number })?.cnt || 0
+        );
+        const localTranslateCodesCount = Number(
+          (db.prepare('SELECT COUNT(*) AS cnt FROM translate_access_codes').get() as { cnt: number })?.cnt || 0
+        );
+        const localTranslateClaimsCount = Number(
+          (db.prepare('SELECT COUNT(*) AS cnt FROM translate_poop_daily_claims').get() as { cnt: number })?.cnt || 0
+        );
+        const localTranslateCooldownsCount = Number(
+          (db.prepare('SELECT COUNT(*) AS cnt FROM translate_free_cooldowns').get() as { cnt: number })?.cnt || 0
+        );
 
-        const [pgProfRes, pgConvRes, pgMsgRes, pgDevRes] = await Promise.all([
+        const [
+          pgProfRes,
+          pgConvRes,
+          pgMsgRes,
+          pgDevRes,
+          pgTrJobRes,
+          pgTrCodeRes,
+          pgTrClaimRes,
+          pgTrCooldownRes,
+        ] = await Promise.all([
           pgDb.select({ cnt: sql<number>`count(*)::int` }).from(profiles),
           pgDb.select({ cnt: sql<number>`count(*)::int` }).from(conversations),
           pgDb.select({ cnt: sql<number>`count(*)::int` }).from(messages),
           pgDb.select({ cnt: sql<number>`count(*)::int` }).from(userDevices),
+          pgDb.select({ cnt: sql<number>`count(*)::int` }).from(translateJobs),
+          pgDb.select({ cnt: sql<number>`count(*)::int` }).from(translateAccessCodes),
+          pgDb.select({ cnt: sql<number>`count(*)::int` }).from(translatePoopDailyClaims),
+          pgDb.select({ cnt: sql<number>`count(*)::int` }).from(translateFreeCooldowns),
         ]);
         const pgProfileCount = Number(pgProfRes[0]?.cnt || 0);
         const pgConvCount = Number(pgConvRes[0]?.cnt || 0);
         const pgMsgCount = Number(pgMsgRes[0]?.cnt || 0);
         const pgDeviceCount = Number(pgDevRes[0]?.cnt || 0);
+        const pgTranslateJobsCount = Number(pgTrJobRes[0]?.cnt || 0);
+        const pgTranslateCodesCount = Number(pgTrCodeRes[0]?.cnt || 0);
+        const pgTranslateClaimsCount = Number(pgTrClaimRes[0]?.cnt || 0);
+        const pgTranslateCooldownsCount = Number(pgTrCooldownRes[0]?.cnt || 0);
 
         // If local SQLite already has profiles that Cloud SQL doesn't have yet, backfill once
         if (localProfileCount > 0 && pgProfileCount === 0) {
@@ -162,7 +196,7 @@ export async function ensureCloudSqlHydrated(forceMerge = false): Promise<void> 
           return;
         }
 
-        // Only skip merging if local SQLite already has at least as many records across all core tables
+        // Only skip merging if local SQLite already has at least as many records across all core & translate tables
         if (
           !forceMerge &&
           localProfileCount > 0 &&
@@ -170,7 +204,11 @@ export async function ensureCloudSqlHydrated(forceMerge = false): Promise<void> 
           localProfileCount >= pgProfileCount &&
           localConvCount >= pgConvCount &&
           localMsgCount >= pgMsgCount &&
-          localDeviceCount >= pgDeviceCount
+          localDeviceCount >= pgDeviceCount &&
+          localTranslateJobsCount >= pgTranslateJobsCount &&
+          localTranslateCodesCount >= pgTranslateCodesCount &&
+          localTranslateClaimsCount >= pgTranslateClaimsCount &&
+          localTranslateCooldownsCount >= pgTranslateCooldownsCount
         ) {
           hydrationDone = true;
           lastStaleSyncCheckAt = Date.now();
@@ -197,6 +235,10 @@ export async function ensureCloudSqlHydrated(forceMerge = false): Promise<void> 
           pgRoles,
           pgCallLogs,
           pgPushSubs,
+          pgTranslateCodes,
+          pgTranslateClaims,
+          pgTranslateCooldowns,
+          pgTranslateJobs,
         ] = await Promise.all([
           pgDb.select().from(platformSettings),
           pgDb.select().from(adminCredentials),
@@ -217,6 +259,10 @@ export async function ensureCloudSqlHydrated(forceMerge = false): Promise<void> 
           pgDb.select().from(adminRoles),
           pgDb.select().from(callLogs),
           pgDb.select().from(pushSubscriptions),
+          pgDb.select().from(translateAccessCodes),
+          pgDb.select().from(translatePoopDailyClaims),
+          pgDb.select().from(translateFreeCooldowns),
+          pgDb.select().from(translateJobs),
         ]);
 
         if (
@@ -677,6 +723,13 @@ export async function ensureCloudSqlHydrated(forceMerge = false): Promise<void> 
           }
         }
 
+          upsertTranslateRowsIntoSqlite({
+            codes: pgTranslateCodes,
+            claims: pgTranslateClaims,
+            cooldowns: pgTranslateCooldowns,
+            jobs: pgTranslateJobs,
+          });
+
           db.exec('COMMIT; PRAGMA foreign_keys = ON;');
         } catch (err) {
           db.exec('ROLLBACK; PRAGMA foreign_keys = ON;');
@@ -796,6 +849,36 @@ async function backfillLocalToCloudSql(): Promise<void> {
     await persistExclusiveAssetToCloud(ex.id);
   }
   await syncExclusivesCatalogSnapshotToCloud();
+
+  const localTrCodes = db.prepare('SELECT id FROM translate_access_codes').all() as { id: string }[];
+  for (const c of localTrCodes) {
+    await persistTranslateCodeToCloud(c.id);
+  }
+  const localTrClaims = db.prepare('SELECT id FROM translate_poop_daily_claims').all() as { id: string }[];
+  for (const cl of localTrClaims) {
+    await persistTranslateDailyClaimToCloud(cl.id);
+  }
+  const localTrCooldowns = db.prepare('SELECT id FROM translate_free_cooldowns').all() as { id: string }[];
+  for (const cd of localTrCooldowns) {
+    await persistTranslateCooldownToCloud(cd.id);
+  }
+  const localTrJobs = db.prepare('SELECT id FROM translate_jobs').all() as { id: string }[];
+  for (const j of localTrJobs) {
+    await persistTranslateJobToCloud(j.id);
+    const jDir = path.resolve(DATA_DIR, 'translate', 'jobs', path.basename(j.id));
+    const origPath = path.resolve(jDir, 'original.epub');
+    const cpPath = path.resolve(jDir, 'checkpoint.json');
+    const outPath = path.resolve(jDir, 'output.epub');
+    const coverPath = path.resolve(jDir, 'cover.bin');
+    const coverMimePath = path.resolve(jDir, 'cover.mime');
+    await persistTranslateJobFilesToCloud(j.id, {
+      originalEpub: fs.existsSync(origPath) ? fs.readFileSync(origPath) : undefined,
+      checkpointJson: fs.existsSync(cpPath) ? fs.readFileSync(cpPath, 'utf8') : undefined,
+      outputEpub: fs.existsSync(outPath) ? fs.readFileSync(outPath) : undefined,
+      coverBin: fs.existsSync(coverPath) ? fs.readFileSync(coverPath) : undefined,
+      coverMime: fs.existsSync(coverMimePath) ? fs.readFileSync(coverMimePath, 'utf8').trim() : undefined,
+    });
+  }
 }
 
 function runCloudSyncBg(task: () => Promise<void>): void {
@@ -1789,6 +1872,10 @@ async function hydrateSingleUserBundleFromPgRow(
     pgCallLogs,
     pgBlocks,
     pgPushSubs,
+    pgUserTrCodes,
+    pgUserTrClaims,
+    pgUserTrCooldowns,
+    pgUserTrJobs,
   ] = await Promise.all([
     convIds.length > 0
       ? pgDb.select().from(conversations).where(inArray(conversations.id, convIds))
@@ -1816,6 +1903,13 @@ async function hydrateSingleUserBundleFromPgRow(
       .from(blockedUsers)
       .where(or(eq(blockedUsers.blockerId, p.id), eq(blockedUsers.blockedId, p.id))),
     pgDb.select().from(pushSubscriptions).where(eq(pushSubscriptions.userId, p.id)),
+    pgDb
+      .select()
+      .from(translateAccessCodes)
+      .where(or(eq(translateAccessCodes.assignedUserId, p.id), eq(translateAccessCodes.redeemedByUserId, p.id))),
+    pgDb.select().from(translatePoopDailyClaims).where(eq(translatePoopDailyClaims.userId, p.id)),
+    pgDb.select().from(translateFreeCooldowns).where(eq(translateFreeCooldowns.userId, p.id)),
+    pgDb.select().from(translateJobs).where(eq(translateJobs.ownerUserId, p.id)),
   ]);
 
   const peerIds = Array.from(
@@ -2137,6 +2231,13 @@ async function hydrateSingleUserBundleFromPgRow(
       );
     }
 
+    upsertTranslateRowsIntoSqlite({
+      codes: pgUserTrCodes,
+      claims: pgUserTrClaims,
+      cooldowns: pgUserTrCooldowns,
+      jobs: pgUserTrJobs,
+    });
+
     db.exec('COMMIT; PRAGMA foreign_keys = ON;');
     return true;
   } catch (err) {
@@ -2220,5 +2321,661 @@ export async function syncMissingProfilesFromCloudIfStale(force = false): Promis
     await ensureCloudSqlHydrated(force);
   } catch {
     // Non-blocking fallback
+  }
+}
+
+// ============================================================================
+// AI TRANSLATE CLOUD SQL SYNC & ARTIFACT PERSISTENCE
+// ============================================================================
+
+function upsertTranslateRowsIntoSqlite(bundle: {
+  codes: Array<typeof translateAccessCodes.$inferSelect>;
+  claims: Array<typeof translatePoopDailyClaims.$inferSelect>;
+  cooldowns: Array<typeof translateFreeCooldowns.$inferSelect>;
+  jobs: Array<typeof translateJobs.$inferSelect>;
+}): void {
+  if (bundle.codes.length > 0) {
+    const stmtCodes = db.prepare(
+      `INSERT INTO translate_access_codes (
+        id, code, tier, duration_minutes, label, status,
+        redeemed_by_device_hash, redeemed_at, expires_at,
+        assigned_user_id, redeemed_by_user_id, redeemed_ip_hash,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        tier = excluded.tier,
+        duration_minutes = excluded.duration_minutes,
+        label = excluded.label,
+        status = excluded.status,
+        redeemed_by_device_hash = COALESCE(excluded.redeemed_by_device_hash, translate_access_codes.redeemed_by_device_hash),
+        redeemed_at = COALESCE(excluded.redeemed_at, translate_access_codes.redeemed_at),
+        expires_at = COALESCE(excluded.expires_at, translate_access_codes.expires_at),
+        assigned_user_id = COALESCE(excluded.assigned_user_id, translate_access_codes.assigned_user_id),
+        redeemed_by_user_id = COALESCE(excluded.redeemed_by_user_id, translate_access_codes.redeemed_by_user_id),
+        redeemed_ip_hash = COALESCE(excluded.redeemed_ip_hash, translate_access_codes.redeemed_ip_hash),
+        updated_at = excluded.updated_at
+      WHERE excluded.updated_at >= translate_access_codes.updated_at`
+    );
+    for (const r of bundle.codes) {
+      stmtCodes.run(
+        r.id,
+        r.code,
+        r.tier,
+        Number(r.durationMinutes || 10),
+        r.label || '',
+        r.status || 'live',
+        r.redeemedByDeviceHash ?? null,
+        r.redeemedAt ?? null,
+        r.expiresAt ?? null,
+        r.assignedUserId ?? null,
+        r.redeemedByUserId ?? null,
+        r.redeemedIpHash ?? null,
+        r.createdAt,
+        r.updatedAt
+      );
+    }
+  }
+
+  if (bundle.claims.length > 0) {
+    const stmtClaims = db.prepare(
+      `INSERT OR REPLACE INTO translate_poop_daily_claims (
+        id, user_id, claim_day, code_id, code, duration_minutes, is_premium_at_claim,
+        device_hash, ip_hash, redeemed_at, cooldown_until, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    for (const r of bundle.claims) {
+      stmtClaims.run(
+        r.id,
+        r.userId,
+        r.claimDay,
+        r.codeId,
+        r.code,
+        Number(r.durationMinutes || 60),
+        Number(r.isPremiumAtClaim || 0),
+        r.deviceHash ?? null,
+        r.ipHash ?? null,
+        r.redeemedAt ?? null,
+        r.cooldownUntil ?? null,
+        r.createdAt
+      );
+    }
+  }
+
+  if (bundle.cooldowns.length > 0) {
+    const stmtCooldowns = db.prepare(
+      `INSERT OR IGNORE INTO translate_free_cooldowns (
+        id, user_id, device_hash, ip_hash, code_id, action_type, cooldown_until, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    for (const r of bundle.cooldowns) {
+      stmtCooldowns.run(
+        r.id,
+        r.userId,
+        r.deviceHash ?? null,
+        r.ipHash ?? null,
+        r.codeId,
+        r.actionType,
+        r.cooldownUntil,
+        r.createdAt
+      );
+    }
+  }
+
+  if (bundle.jobs.length > 0) {
+    const stmtJobs = db.prepare(
+      `INSERT INTO translate_jobs (
+        id, owner_device_hash, owner_user_id, file_name, file_size_bytes, is_sample,
+        title, author, detected_language, source_language, target_language, mode, engine_tier,
+        status, phase, total_chapters, completed_chapters, total_paragraphs, completed_paragraphs,
+        asset_counts_json, cover_href, book_context_json, error_message,
+        b2_file_id, b2_file_name, b2_bucket_id, b2_cloud_status, b2_uploaded_at,
+        b2_expires_at, retention_days, account_tier_at_export, b2_error, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        owner_user_id = COALESCE(excluded.owner_user_id, translate_jobs.owner_user_id),
+        source_language = excluded.source_language,
+        target_language = excluded.target_language,
+        mode = excluded.mode,
+        engine_tier = excluded.engine_tier,
+        status = excluded.status,
+        phase = excluded.phase,
+        total_chapters = excluded.total_chapters,
+        completed_chapters = excluded.completed_chapters,
+        total_paragraphs = excluded.total_paragraphs,
+        completed_paragraphs = excluded.completed_paragraphs,
+        asset_counts_json = excluded.asset_counts_json,
+        cover_href = COALESCE(excluded.cover_href, translate_jobs.cover_href),
+        book_context_json = excluded.book_context_json,
+        error_message = excluded.error_message,
+        b2_file_id = COALESCE(excluded.b2_file_id, translate_jobs.b2_file_id),
+        b2_file_name = COALESCE(excluded.b2_file_name, translate_jobs.b2_file_name),
+        b2_bucket_id = COALESCE(excluded.b2_bucket_id, translate_jobs.b2_bucket_id),
+        b2_cloud_status = excluded.b2_cloud_status,
+        b2_uploaded_at = COALESCE(excluded.b2_uploaded_at, translate_jobs.b2_uploaded_at),
+        b2_expires_at = COALESCE(excluded.b2_expires_at, translate_jobs.b2_expires_at),
+        retention_days = COALESCE(excluded.retention_days, translate_jobs.retention_days),
+        account_tier_at_export = COALESCE(excluded.account_tier_at_export, translate_jobs.account_tier_at_export),
+        b2_error = excluded.b2_error,
+        updated_at = excluded.updated_at
+      WHERE excluded.updated_at >= translate_jobs.updated_at`
+    );
+    for (const r of bundle.jobs) {
+      stmtJobs.run(
+        r.id,
+        r.ownerDeviceHash,
+        r.ownerUserId ?? null,
+        r.fileName,
+        Number(r.fileSizeBytes || 0),
+        Number(r.isSample || 0),
+        r.title,
+        r.author || 'Unknown Author',
+        r.detectedLanguage || 'English',
+        r.sourceLanguage || 'auto',
+        r.targetLanguage || 'German',
+        r.mode ?? null,
+        r.engineTier ?? null,
+        r.status || 'parsed',
+        r.phase || 'ready',
+        Number(r.totalChapters || 0),
+        Number(r.completedChapters || 0),
+        Number(r.totalParagraphs || 0),
+        Number(r.completedParagraphs || 0),
+        r.assetCountsJson || '{}',
+        r.coverHref ?? null,
+        r.bookContextJson || '{}',
+        r.errorMessage ?? null,
+        r.b2FileId ?? null,
+        r.b2FileName ?? null,
+        r.b2BucketId ?? null,
+        r.b2CloudStatus || 'none',
+        r.b2UploadedAt ?? null,
+        r.b2ExpiresAt ?? null,
+        r.retentionDays ?? null,
+        r.accountTierAtExport ?? null,
+        r.b2Error ?? null,
+        r.createdAt,
+        r.updatedAt
+      );
+    }
+  }
+}
+
+export function persistPlatformSettingKeyToCloudBg(key: string): void {
+  runCloudSyncBg(async () => {
+    if (!pgDb) return;
+    const r = db
+      .prepare('SELECT key, value, updated_at FROM platform_settings WHERE key = ?')
+      .get(key) as { key: string; value: string; updated_at: string } | undefined;
+    if (!r) return;
+    await pgDb
+      .insert(platformSettings)
+      .values({ key: r.key, value: r.value, updatedAt: r.updated_at })
+      .onConflictDoUpdate({
+        target: platformSettings.key,
+        set: { value: r.value, updatedAt: r.updated_at },
+      });
+  });
+}
+
+export async function persistTranslateCodeToCloud(codeId: string): Promise<void> {
+  if (!pgDb) return;
+  const r = db.prepare('SELECT * FROM translate_access_codes WHERE id = ?').get(codeId) as
+    | Record<string, unknown>
+    | undefined;
+  if (!r) return;
+  await pgDb
+    .insert(translateAccessCodes)
+    .values({
+      id: String(r.id),
+      code: String(r.code),
+      tier: String(r.tier),
+      durationMinutes: Number(r.duration_minutes || 10),
+      label: String(r.label || ''),
+      status: String(r.status || 'live'),
+      redeemedByDeviceHash: r.redeemed_by_device_hash ? String(r.redeemed_by_device_hash) : null,
+      redeemedAt: r.redeemed_at ? String(r.redeemed_at) : null,
+      expiresAt: r.expires_at ? String(r.expires_at) : null,
+      assignedUserId: r.assigned_user_id ? String(r.assigned_user_id) : null,
+      redeemedByUserId: r.redeemed_by_user_id ? String(r.redeemed_by_user_id) : null,
+      redeemedIpHash: r.redeemed_ip_hash ? String(r.redeemed_ip_hash) : null,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    })
+    .onConflictDoUpdate({
+      target: translateAccessCodes.id,
+      set: {
+        tier: String(r.tier),
+        durationMinutes: Number(r.duration_minutes || 10),
+        label: String(r.label || ''),
+        status: String(r.status || 'live'),
+        redeemedByDeviceHash: r.redeemed_by_device_hash ? String(r.redeemed_by_device_hash) : null,
+        redeemedAt: r.redeemed_at ? String(r.redeemed_at) : null,
+        expiresAt: r.expires_at ? String(r.expires_at) : null,
+        assignedUserId: r.assigned_user_id ? String(r.assigned_user_id) : null,
+        redeemedByUserId: r.redeemed_by_user_id ? String(r.redeemed_by_user_id) : null,
+        redeemedIpHash: r.redeemed_ip_hash ? String(r.redeemed_ip_hash) : null,
+        updatedAt: String(r.updated_at),
+      },
+    });
+}
+
+export function persistTranslateCodeToCloudBg(codeId: string): void {
+  runCloudSyncBg(() => persistTranslateCodeToCloud(codeId));
+}
+
+export function removeTranslateCodeFromCloudBg(codeId: string): void {
+  runCloudSyncBg(async () => {
+    if (!pgDb) return;
+    await pgDb.delete(translateAccessCodes).where(eq(translateAccessCodes.id, codeId));
+  });
+}
+
+export async function persistTranslateDailyClaimToCloud(claimId: string): Promise<void> {
+  if (!pgDb) return;
+  const r = db.prepare('SELECT * FROM translate_poop_daily_claims WHERE id = ?').get(claimId) as
+    | Record<string, unknown>
+    | undefined;
+  if (!r) return;
+
+  const upsert = () =>
+    pgDb!
+      .insert(translatePoopDailyClaims)
+      .values({
+        id: String(r.id),
+        userId: String(r.user_id),
+        claimDay: String(r.claim_day),
+        codeId: String(r.code_id),
+        code: String(r.code),
+        durationMinutes: Number(r.duration_minutes || 60),
+        isPremiumAtClaim: Number(r.is_premium_at_claim || 0),
+        deviceHash: r.device_hash ? String(r.device_hash) : null,
+        ipHash: r.ip_hash ? String(r.ip_hash) : null,
+        redeemedAt: r.redeemed_at ? String(r.redeemed_at) : null,
+        cooldownUntil: r.cooldown_until ? String(r.cooldown_until) : null,
+        createdAt: String(r.created_at),
+      })
+      .onConflictDoUpdate({
+        target: [translatePoopDailyClaims.userId, translatePoopDailyClaims.claimDay],
+        set: {
+          codeId: String(r.code_id),
+          code: String(r.code),
+          durationMinutes: Number(r.duration_minutes || 60),
+          isPremiumAtClaim: Number(r.is_premium_at_claim || 0),
+          deviceHash: r.device_hash ? String(r.device_hash) : null,
+          ipHash: r.ip_hash ? String(r.ip_hash) : null,
+          redeemedAt: r.redeemed_at ? String(r.redeemed_at) : null,
+          cooldownUntil: r.cooldown_until ? String(r.cooldown_until) : null,
+        },
+      });
+
+  try {
+    await upsert();
+  } catch (err) {
+    if (isPgForeignKeyError(err)) {
+      await persistProfileToCloud(String(r.user_id));
+      await upsert();
+    } else {
+      throw err;
+    }
+  }
+}
+
+export function persistTranslateDailyClaimToCloudBg(claimId: string): void {
+  runCloudSyncBg(() => persistTranslateDailyClaimToCloud(claimId));
+}
+
+export async function persistTranslateCooldownToCloud(cooldownId: string): Promise<void> {
+  if (!pgDb) return;
+  const r = db.prepare('SELECT * FROM translate_free_cooldowns WHERE id = ?').get(cooldownId) as
+    | Record<string, unknown>
+    | undefined;
+  if (!r) return;
+
+  const insertFn = () =>
+    pgDb!
+      .insert(translateFreeCooldowns)
+      .values({
+        id: String(r.id),
+        userId: String(r.user_id),
+        deviceHash: r.device_hash ? String(r.device_hash) : null,
+        ipHash: r.ip_hash ? String(r.ip_hash) : null,
+        codeId: String(r.code_id),
+        actionType: String(r.action_type),
+        cooldownUntil: String(r.cooldown_until),
+        createdAt: String(r.created_at),
+      })
+      .onConflictDoNothing();
+
+  try {
+    await insertFn();
+  } catch (err) {
+    if (isPgForeignKeyError(err)) {
+      await persistProfileToCloud(String(r.user_id));
+      await insertFn();
+    } else {
+      throw err;
+    }
+  }
+}
+
+export function persistTranslateCooldownToCloudBg(cooldownId: string): void {
+  runCloudSyncBg(() => persistTranslateCooldownToCloud(cooldownId));
+}
+
+export async function persistTranslateJobToCloud(jobId: string): Promise<void> {
+  if (!pgDb) return;
+  const r = db.prepare('SELECT * FROM translate_jobs WHERE id = ?').get(jobId) as
+    | Record<string, unknown>
+    | undefined;
+  if (!r) return;
+
+  await pgDb
+    .insert(translateJobs)
+    .values({
+      id: String(r.id),
+      ownerDeviceHash: String(r.owner_device_hash),
+      ownerUserId: r.owner_user_id ? String(r.owner_user_id) : null,
+      fileName: String(r.file_name),
+      fileSizeBytes: Number(r.file_size_bytes || 0),
+      isSample: Number(r.is_sample || 0),
+      title: String(r.title),
+      author: String(r.author || 'Unknown Author'),
+      detectedLanguage: String(r.detected_language || 'English'),
+      sourceLanguage: String(r.source_language || 'auto'),
+      targetLanguage: String(r.target_language || 'German'),
+      mode: r.mode ? String(r.mode) : null,
+      engineTier: r.engine_tier ? String(r.engine_tier) : null,
+      status: String(r.status || 'parsed'),
+      phase: String(r.phase || 'ready'),
+      totalChapters: Number(r.total_chapters || 0),
+      completedChapters: Number(r.completed_chapters || 0),
+      totalParagraphs: Number(r.total_paragraphs || 0),
+      completedParagraphs: Number(r.completed_paragraphs || 0),
+      assetCountsJson: String(r.asset_counts_json || '{}'),
+      coverHref: r.cover_href ? String(r.cover_href) : null,
+      bookContextJson: String(r.book_context_json || '{}'),
+      errorMessage: r.error_message ? String(r.error_message) : null,
+      b2FileId: r.b2_file_id ? String(r.b2_file_id) : null,
+      b2FileName: r.b2_file_name ? String(r.b2_file_name) : null,
+      b2BucketId: r.b2_bucket_id ? String(r.b2_bucket_id) : null,
+      b2CloudStatus: String(r.b2_cloud_status || 'none'),
+      b2UploadedAt: r.b2_uploaded_at ? String(r.b2_uploaded_at) : null,
+      b2ExpiresAt: r.b2_expires_at ? String(r.b2_expires_at) : null,
+      retentionDays:
+        r.retention_days !== null && r.retention_days !== undefined ? Number(r.retention_days) : null,
+      accountTierAtExport: r.account_tier_at_export ? String(r.account_tier_at_export) : null,
+      b2Error: r.b2_error ? String(r.b2_error) : null,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    })
+    .onConflictDoUpdate({
+      target: translateJobs.id,
+      set: {
+        ownerUserId: r.owner_user_id ? String(r.owner_user_id) : null,
+        sourceLanguage: String(r.source_language || 'auto'),
+        targetLanguage: String(r.target_language || 'German'),
+        mode: r.mode ? String(r.mode) : null,
+        engineTier: r.engine_tier ? String(r.engine_tier) : null,
+        status: String(r.status || 'parsed'),
+        phase: String(r.phase || 'ready'),
+        totalChapters: Number(r.total_chapters || 0),
+        completedChapters: Number(r.completed_chapters || 0),
+        totalParagraphs: Number(r.total_paragraphs || 0),
+        completedParagraphs: Number(r.completed_paragraphs || 0),
+        coverHref: r.cover_href ? String(r.cover_href) : null,
+        bookContextJson: String(r.book_context_json || '{}'),
+        errorMessage: r.error_message ? String(r.error_message) : null,
+        b2FileId: r.b2_file_id ? String(r.b2_file_id) : null,
+        b2FileName: r.b2_file_name ? String(r.b2_file_name) : null,
+        b2BucketId: r.b2_bucket_id ? String(r.b2_bucket_id) : null,
+        b2CloudStatus: String(r.b2_cloud_status || 'none'),
+        b2UploadedAt: r.b2_uploaded_at ? String(r.b2_uploaded_at) : null,
+        b2ExpiresAt: r.b2_expires_at ? String(r.b2_expires_at) : null,
+        retentionDays:
+          r.retention_days !== null && r.retention_days !== undefined ? Number(r.retention_days) : null,
+        accountTierAtExport: r.account_tier_at_export ? String(r.account_tier_at_export) : null,
+        b2Error: r.b2_error ? String(r.b2_error) : null,
+        updatedAt: String(r.updated_at),
+      },
+    });
+}
+
+export function persistTranslateJobToCloudBg(jobId: string): void {
+  runCloudSyncBg(() => persistTranslateJobToCloud(jobId));
+}
+
+export async function removeTranslateJobFromCloud(jobId: string): Promise<void> {
+  if (!pgDb) return;
+  try {
+    await pgDb.delete(translateJobs).where(eq(translateJobs.id, jobId));
+  } catch (err) {
+    console.warn('[cloudsql-sync] remove translate job warning:', err instanceof Error ? err.message : err);
+  }
+}
+
+export interface TranslateJobFilesPayload {
+  originalEpub?: Buffer;
+  checkpointJson?: string;
+  outputEpub?: Buffer;
+  coverBin?: Buffer;
+  coverMime?: string;
+}
+
+export async function persistTranslateJobFilesToCloud(
+  jobId: string,
+  parts: TranslateJobFilesPayload
+): Promise<void> {
+  if (!pgDb) return;
+  const now = new Date().toISOString();
+  const updateSet: Record<string, string | null> = { updatedAt: now };
+
+  if (parts.originalEpub !== undefined) {
+    updateSet.originalEpubB64 = parts.originalEpub.toString('base64');
+  }
+  if (parts.checkpointJson !== undefined) {
+    updateSet.checkpointJson = parts.checkpointJson;
+  }
+  if (parts.outputEpub !== undefined) {
+    updateSet.outputEpubB64 = parts.outputEpub.toString('base64');
+  }
+  if (parts.coverBin !== undefined) {
+    updateSet.coverBinB64 = parts.coverBin.toString('base64');
+  }
+  if (parts.coverMime !== undefined) {
+    updateSet.coverMime = parts.coverMime;
+  }
+
+  const upsert = () =>
+    pgDb!
+      .insert(translateJobFiles)
+      .values({
+        jobId,
+        originalEpubB64: updateSet.originalEpubB64 ?? null,
+        checkpointJson: updateSet.checkpointJson ?? null,
+        outputEpubB64: updateSet.outputEpubB64 ?? null,
+        coverBinB64: updateSet.coverBinB64 ?? null,
+        coverMime: updateSet.coverMime ?? null,
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: translateJobFiles.jobId,
+        set: updateSet,
+      });
+
+  try {
+    await upsert();
+  } catch (err) {
+    if (isPgForeignKeyError(err)) {
+      await persistTranslateJobToCloud(jobId);
+      await upsert();
+    } else {
+      throw err;
+    }
+  }
+}
+
+export function persistTranslateJobFilesToCloudBg(
+  jobId: string,
+  parts: TranslateJobFilesPayload
+): void {
+  runCloudSyncBg(() => persistTranslateJobFilesToCloud(jobId, parts));
+}
+
+function writeFileAtomic(targetPath: string, data: Buffer | string): void {
+  const dir = path.dirname(targetPath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = `${targetPath}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  if (typeof data === 'string') {
+    fs.writeFileSync(tmpPath, data, 'utf8');
+  } else {
+    fs.writeFileSync(tmpPath, data);
+  }
+  fs.renameSync(tmpPath, targetPath);
+}
+
+const jobFileHydrationInFlight = new Map<string, Promise<boolean>>();
+
+export async function hydrateTranslateJobFilesFromCloud(
+  jobId: string,
+  opts: {
+    includeOriginal?: boolean;
+    includeCheckpoint?: boolean;
+    includeOutput?: boolean;
+    includeCover?: boolean;
+  } = {}
+): Promise<boolean> {
+  if (!pgDb) return false;
+  if (!/^[a-zA-Z0-9_-]{8,64}$/.test(jobId)) return false;
+
+  const needOriginal = opts.includeOriginal ?? false;
+  const needCheckpoint = opts.includeCheckpoint ?? true;
+  const needOutput = opts.includeOutput ?? false;
+  const needCover = opts.includeCover ?? false;
+
+  const jobDir = path.resolve(DATA_DIR, 'translate', 'jobs', path.basename(jobId));
+  const ownerPath = path.resolve(jobDir, 'owner.txt');
+  const origPath = path.resolve(jobDir, 'original.epub');
+  const cpPath = path.resolve(jobDir, 'checkpoint.json');
+  const outPath = path.resolve(jobDir, 'output.epub');
+  const coverPath = path.resolve(jobDir, 'cover.bin');
+  const coverMimePath = path.resolve(jobDir, 'cover.mime');
+
+  const alreadySatisfied =
+    fs.existsSync(ownerPath) &&
+    (!needOriginal || fs.existsSync(origPath)) &&
+    (!needCheckpoint || fs.existsSync(cpPath)) &&
+    (!needOutput || fs.existsSync(outPath)) &&
+    (!needCover || fs.existsSync(coverPath));
+
+  if (alreadySatisfied) return true;
+
+  const cacheKey = `${jobId}:${needOriginal ? 1 : 0}${needCheckpoint ? 1 : 0}${needOutput ? 1 : 0}${needCover ? 1 : 0}`;
+  const existing = jobFileHydrationInFlight.get(cacheKey);
+  if (existing) return existing;
+
+  const task = (async () => {
+    try {
+      const localJobRow = db
+        .prepare('SELECT owner_device_hash FROM translate_jobs WHERE id = ?')
+        .get(jobId) as { owner_device_hash?: string } | undefined;
+
+      const selectedCols: {
+        jobId: typeof translateJobFiles.jobId;
+        originalEpubB64?: typeof translateJobFiles.originalEpubB64;
+        checkpointJson?: typeof translateJobFiles.checkpointJson;
+        outputEpubB64?: typeof translateJobFiles.outputEpubB64;
+        coverBinB64?: typeof translateJobFiles.coverBinB64;
+        coverMime?: typeof translateJobFiles.coverMime;
+      } = { jobId: translateJobFiles.jobId };
+
+      if (needOriginal) selectedCols.originalEpubB64 = translateJobFiles.originalEpubB64;
+      if (needCheckpoint) selectedCols.checkpointJson = translateJobFiles.checkpointJson;
+      if (needOutput) selectedCols.outputEpubB64 = translateJobFiles.outputEpubB64;
+      if (needCover) {
+        selectedCols.coverBinB64 = translateJobFiles.coverBinB64;
+        selectedCols.coverMime = translateJobFiles.coverMime;
+      }
+
+      const rows = await pgDb!
+        .select(selectedCols)
+        .from(translateJobFiles)
+        .where(eq(translateJobFiles.jobId, jobId))
+        .limit(1);
+
+      const fileRow = rows[0];
+
+      if (localJobRow?.owner_device_hash && !fs.existsSync(ownerPath)) {
+        writeFileAtomic(ownerPath, localJobRow.owner_device_hash);
+      } else if (!fs.existsSync(ownerPath)) {
+        const pgJob = await pgDb!
+          .select({ ownerDeviceHash: translateJobs.ownerDeviceHash })
+          .from(translateJobs)
+          .where(eq(translateJobs.id, jobId))
+          .limit(1);
+        if (pgJob[0]?.ownerDeviceHash) {
+          writeFileAtomic(ownerPath, pgJob[0].ownerDeviceHash);
+        }
+      }
+
+      if (!fileRow) return false;
+
+      let wroteAny = false;
+      if (needOriginal && fileRow.originalEpubB64 && !fs.existsSync(origPath)) {
+        writeFileAtomic(origPath, Buffer.from(fileRow.originalEpubB64, 'base64'));
+        wroteAny = true;
+      }
+      if (needCheckpoint && fileRow.checkpointJson && !fs.existsSync(cpPath)) {
+        writeFileAtomic(cpPath, fileRow.checkpointJson);
+        wroteAny = true;
+      }
+      if (needOutput && fileRow.outputEpubB64 && !fs.existsSync(outPath)) {
+        writeFileAtomic(outPath, Buffer.from(fileRow.outputEpubB64, 'base64'));
+        wroteAny = true;
+      }
+      if (needCover && fileRow.coverBinB64 && !fs.existsSync(coverPath)) {
+        writeFileAtomic(coverPath, Buffer.from(fileRow.coverBinB64, 'base64'));
+        if (fileRow.coverMime) {
+          writeFileAtomic(coverMimePath, fileRow.coverMime);
+        }
+        wroteAny = true;
+      }
+
+      return wroteAny || fs.existsSync(cpPath) || fs.existsSync(outPath) || fs.existsSync(origPath);
+    } catch (err) {
+      console.warn(`[cloudsql-sync] hydrate job files (${jobId}) warning:`, err instanceof Error ? err.message : err);
+      return false;
+    }
+  })().finally(() => {
+    jobFileHydrationInFlight.delete(cacheKey);
+  });
+
+  jobFileHydrationInFlight.set(cacheKey, task);
+  return task;
+}
+
+let lastTranslateSyncAt = 0;
+
+export async function syncTranslateDataFromCloud(force = false): Promise<void> {
+  if (!pgDb) return;
+  const now = Date.now();
+  if (!force && now - lastTranslateSyncAt < 8000) return;
+  lastTranslateSyncAt = now;
+  try {
+    const [codes, claims, cooldowns, jobs] = await Promise.all([
+      pgDb.select().from(translateAccessCodes),
+      pgDb.select().from(translatePoopDailyClaims),
+      pgDb.select().from(translateFreeCooldowns),
+      pgDb.select().from(translateJobs),
+    ]);
+    db.exec('PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE;');
+    try {
+      upsertTranslateRowsIntoSqlite({ codes, claims, cooldowns, jobs });
+      db.exec('COMMIT; PRAGMA foreign_keys = ON;');
+    } catch (err) {
+      db.exec('ROLLBACK; PRAGMA foreign_keys = ON;');
+      throw err;
+    }
+  } catch (err) {
+    console.warn('[cloudsql-sync] sync translate data warning:', err instanceof Error ? err.message : err);
   }
 }

@@ -389,3 +389,111 @@ export const pushSubscriptions = pgTable('push_subscriptions', {
   createdAt: text('created_at').notNull(),
   updatedAt: text('updated_at').notNull(),
 });
+
+// 21. AI Translate Access Codes
+export const translateAccessCodes = pgTable('translate_access_codes', {
+  id: text('id').primaryKey(),
+  code: text('code').notNull().unique(),
+  tier: text('tier').notNull(),
+  durationMinutes: integer('duration_minutes').notNull().default(10),
+  label: text('label').notNull().default(''),
+  status: text('status').notNull().default('live'),
+  redeemedByDeviceHash: text('redeemed_by_device_hash'),
+  redeemedAt: text('redeemed_at'),
+  expiresAt: text('expires_at'),
+  assignedUserId: text('assigned_user_id'),
+  redeemedByUserId: text('redeemed_by_user_id'),
+  redeemedIpHash: text('redeemed_ip_hash'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});
+
+// 22. Daily Free Poop (beta) Claims
+export const translatePoopDailyClaims = pgTable(
+  'translate_poop_daily_claims',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => profiles.id, { onDelete: 'cascade' }),
+    claimDay: text('claim_day').notNull(),
+    codeId: text('code_id').notNull(),
+    code: text('code').notNull(),
+    durationMinutes: integer('duration_minutes').notNull(),
+    isPremiumAtClaim: integer('is_premium_at_claim').notNull().default(0),
+    deviceHash: text('device_hash'),
+    ipHash: text('ip_hash'),
+    redeemedAt: text('redeemed_at'),
+    cooldownUntil: text('cooldown_until'),
+    createdAt: text('created_at').notNull(),
+  },
+  (table) => [
+    uniqueIndex('translate_poop_claims_user_day_uidx').on(table.userId, table.claimDay),
+  ]
+);
+
+// 23. 24-Hour Anti-Laundering Cooldown Ledger
+export const translateFreeCooldowns = pgTable('translate_free_cooldowns', {
+  id: text('id').primaryKey(),
+  userId: text('user_id')
+    .notNull()
+    .references(() => profiles.id, { onDelete: 'cascade' }),
+  deviceHash: text('device_hash'),
+  ipHash: text('ip_hash'),
+  codeId: text('code_id').notNull(),
+  actionType: text('action_type').notNull(),
+  cooldownUntil: text('cooldown_until').notNull(),
+  createdAt: text('created_at').notNull(),
+});
+
+// 24. AI Translate EPUB Jobs (Persistent History & Resume State)
+export const translateJobs = pgTable('translate_jobs', {
+  id: text('id').primaryKey(),
+  ownerDeviceHash: text('owner_device_hash').notNull(),
+  ownerUserId: text('owner_user_id'),
+  fileName: text('file_name').notNull(),
+  fileSizeBytes: bigint('file_size_bytes', { mode: 'number' }).notNull(),
+  isSample: integer('is_sample').notNull().default(0),
+  title: text('title').notNull(),
+  author: text('author').notNull().default('Unknown Author'),
+  detectedLanguage: text('detected_language').notNull().default('English'),
+  sourceLanguage: text('source_language').notNull().default('auto'),
+  targetLanguage: text('target_language').notNull().default('German'),
+  mode: text('mode'),
+  engineTier: text('engine_tier'),
+  status: text('status').notNull().default('parsed'),
+  phase: text('phase').notNull().default('ready'),
+  totalChapters: integer('total_chapters').notNull().default(0),
+  completedChapters: integer('completed_chapters').notNull().default(0),
+  totalParagraphs: integer('total_paragraphs').notNull().default(0),
+  completedParagraphs: integer('completed_paragraphs').notNull().default(0),
+  assetCountsJson: text('asset_counts_json').notNull().default('{}'),
+  coverHref: text('cover_href'),
+  bookContextJson: text('book_context_json').notNull().default('{}'),
+  errorMessage: text('error_message'),
+  b2FileId: text('b2_file_id'),
+  b2FileName: text('b2_file_name'),
+  b2BucketId: text('b2_bucket_id'),
+  b2CloudStatus: text('b2_cloud_status').notNull().default('none'),
+  b2UploadedAt: text('b2_uploaded_at'),
+  b2ExpiresAt: text('b2_expires_at'),
+  retentionDays: integer('retention_days'),
+  accountTierAtExport: text('account_tier_at_export'),
+  b2Error: text('b2_error'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});
+
+// 25. AI Translate EPUB Artifacts & Checkpoint Blobs (Survives Ephemeral Container Restarts)
+export const translateJobFiles = pgTable('translate_job_files', {
+  jobId: text('job_id')
+    .primaryKey()
+    .references(() => translateJobs.id, { onDelete: 'cascade' }),
+  originalEpubB64: text('original_epub_b64'),
+  checkpointJson: text('checkpoint_json'),
+  outputEpubB64: text('output_epub_b64'),
+  coverBinB64: text('cover_bin_b64'),
+  coverMime: text('cover_mime'),
+  updatedAt: text('updated_at').notNull(),
+});
+

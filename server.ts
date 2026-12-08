@@ -7,6 +7,7 @@ import { createApiRouter } from './server/routes.ts';
 import { ensureCloudSqlHydrated } from './server/cloudSync.ts';
 import { ensureCompanionProfile } from './server/companion.ts';
 import { stopMeteredTurnUsagePoller } from './server/metered.ts';
+import { resumeInterruptedTranslateJobsOnBoot } from './server/translate.ts';
 import { attachWebSocketServer } from './server/ws.ts';
 
 async function startServer() {
@@ -15,6 +16,9 @@ async function startServer() {
   });
   await ensureCompanionProfile().catch((err) => {
     console.warn('[startup] Companion profile warning:', err instanceof Error ? err.message : err);
+  });
+  void resumeInterruptedTranslateJobsOnBoot().catch((err) => {
+    console.warn('[startup] Translate resume warning:', err instanceof Error ? err.message : err);
   });
 
   const app = express();

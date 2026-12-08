@@ -26,6 +26,21 @@ import { sendPushNotificationToUser } from './push.ts';
 import { rememberFactDirect } from './gbrain.ts';
 import { saveMessageToUserSelfChat } from './savedMessages.ts';
 import {
+  hydrateTranslateJobFilesFromCloud,
+  isCloudSqlActive,
+  persistPlatformSettingKeyToCloudBg,
+  persistTranslateCodeToCloudBg,
+  persistTranslateCooldownToCloudBg,
+  persistTranslateDailyClaimToCloudBg,
+  persistTranslateJobFilesToCloud,
+  persistTranslateJobFilesToCloudBg,
+  persistTranslateJobToCloud,
+  persistTranslateJobToCloudBg,
+  removeTranslateCodeFromCloudBg,
+  removeTranslateJobFromCloud,
+  syncTranslateDataFromCloud,
+} from './cloudSync.ts';
+import {
   buildSampleJapaneseNovelEpub,
   exportTranslatedEpub,
   MAX_EPUB_BYTES,
@@ -210,6 +225,7 @@ function getDownloadSigningSecret(): string {
     `INSERT OR IGNORE INTO platform_settings (key, value, updated_at)
      VALUES ('translate_download_secret', ?, ?)`
   ).run(generated, nowIso);
+  persistPlatformSettingKeyToCloudBg('translate_download_secret');
   cachedDownloadSigningSecret = generated;
   return generated;
 }
@@ -241,6 +257,8 @@ function verifyCloudDownloadToken(jobId: string, rawToken: string | undefined): 
   return timingSafeEqualStr(sig, expectedSig);
 }
 
+let lastCapturedPublicOrigin: string | null = null;
+
 function capturePublicOriginFromRequest(req: Request): void {
   try {
     let candidate = '';
@@ -271,11 +289,17 @@ function capturePublicOriginFromRequest(req: Request): void {
       !/^https?:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(String(existing?.value));
     if (isLocalCandidate && existingIsPublic) return;
 
-    db.prepare(
-      `INSERT INTO platform_settings (key, value, updated_at)
-       VALUES ('public_app_origin', ?, ?)
-       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
-    ).run(candidate, new Date().toISOString());
+    if (existing?.value !== candidate) {
+      db.prepare(
+        `INSERT INTO platform_settings (key, value, updated_at)
+         VALUES ('public_app_origin', ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+      ).run(candidate, new Date().toISOString());
+    }
+    if (lastCapturedPublicOrigin !== candidate) {
+      lastCapturedPublicOrigin = candidate;
+      persistPlatformSettingKeyToCloudBg('public_app_origin');
+    }
   } catch {
     // Non-fatal
   }
@@ -352,9 +376,15 @@ async function verifyJobOwnershipAsync(
 ): Promise<{ ownerHash: string; userId: string | null; row: TranslateJobRow } | null> {
   if (!/^[a-zA-Z0-9_-]{8,64}$/.test(jobId)) return null;
 
-  const row = db
+  let row = db
     .prepare('SELECT * FROM translate_jobs WHERE id = ?')
     .get(jobId) as TranslateJobRow | undefined;
+  if (!row && isCloudSqlActive()) {
+    await syncTranslateDataFromCloud();
+    row = db
+      .prepare('SELECT * FROM translate_jobs WHERE id = ?')
+      .get(jobId) as TranslateJobRow | undefined;
+  }
   if (!row) return null;
 
   const currentUserId = await getAuthenticatedUserId(req);
@@ -370,7 +400,14 @@ async function verifyJobOwnershipAsync(
   if (!deviceHash || !timingSafeEqualStr(row.owner_device_hash, deviceHash)) return null;
 
   const ownerTxtPath = path.resolve(getJobDir(jobId), 'owner.txt');
-  if (!fs.existsSync(ownerTxtPath)) return null;
+  if (!fs.existsSync(ownerTxtPath)) {
+    await hydrateTranslateJobFilesFromCloud(jobId, { includeCheckpoint: false });
+  }
+  if (!fs.existsSync(ownerTxtPath)) {
+    // Job row exists in synced DB with matching deviceHash; recreate marker safely
+    fs.mkdirSync(getJobDir(jobId), { recursive: true });
+    fs.writeFileSync(ownerTxtPath, row.owner_device_hash, 'utf8');
+  }
   const diskOwnerHash = fs.readFileSync(ownerTxtPath, 'utf8').trim();
   if (!diskOwnerHash || !timingSafeEqualStr(diskOwnerHash, deviceHash)) return null;
 
@@ -431,7 +468,7 @@ interface TranslateJobRow {
   updated_at: string;
 }
 
-function getDeviceActiveAccess(deviceHash: string): {
+function getDeviceActiveAccess(deviceHash: string, userId?: string | null): {
   unlocked: boolean;
   codeId: string | null;
   tier: EngineTier | null;
@@ -441,13 +478,24 @@ function getDeviceActiveAccess(deviceHash: string): {
   label: string | null;
 } {
   const nowMs = Date.now();
-  const rows = db
-    .prepare(
-      `SELECT * FROM translate_access_codes
-       WHERE redeemed_by_device_hash = ? AND status = 'live' AND expires_at IS NOT NULL
-       ORDER BY expires_at DESC`
-    )
-    .all(deviceHash) as unknown as TranslateCodeRow[];
+  const rows = (
+    userId
+      ? db
+          .prepare(
+            `SELECT * FROM translate_access_codes
+             WHERE (redeemed_by_device_hash = ? OR redeemed_by_user_id = ?)
+               AND status = 'live' AND expires_at IS NOT NULL
+             ORDER BY expires_at DESC`
+          )
+          .all(deviceHash, userId)
+      : db
+          .prepare(
+            `SELECT * FROM translate_access_codes
+             WHERE redeemed_by_device_hash = ? AND status = 'live' AND expires_at IS NOT NULL
+             ORDER BY expires_at DESC`
+          )
+          .all(deviceHash)
+  ) as unknown as TranslateCodeRow[];
 
   for (const row of rows) {
     if (!row.expires_at) continue;
@@ -496,10 +544,10 @@ function broadcastJobEvent(jobId: string, event: string, data: unknown): void {
   }
 }
 
-function broadcastDeviceAccessEvent(deviceHash: string): void {
+function broadcastDeviceAccessEvent(deviceHash: string, userId?: string | null): void {
   const set = deviceSseSubscribers.get(deviceHash);
   if (!set) return;
-  const access = getDeviceActiveAccess(deviceHash);
+  const access = getDeviceActiveAccess(deviceHash, userId);
   for (const res of set) {
     sendSseEvent(res, 'timer', access);
   }
@@ -513,6 +561,16 @@ function readCheckpoint(jobId: string): CheckpointFile | null {
   } catch {
     return null;
   }
+}
+
+async function readCheckpointWithCloudHydration(jobId: string): Promise<CheckpointFile | null> {
+  const local = readCheckpoint(jobId);
+  if (local) return local;
+  await hydrateTranslateJobFilesFromCloud(jobId, {
+    includeCheckpoint: true,
+    includeOriginal: false,
+  });
+  return readCheckpoint(jobId);
 }
 
 function writeCheckpointAtomic(jobId: string, checkpoint: CheckpointFile): void {
@@ -2247,6 +2305,20 @@ async function translateBatchSegments(params: {
   return parsed;
 }
 
+const lastJobMetaCloudSyncAt = new Map<string, number>();
+const lastCheckpointCloudSyncAt = new Map<string, number>();
+
+function maybeSyncCheckpointToCloud(jobId: string, checkpoint: CheckpointFile, force = false): void {
+  if (!isCloudSqlActive()) return;
+  const now = Date.now();
+  const prev = lastCheckpointCloudSyncAt.get(jobId) || 0;
+  if (!force && now - prev < 12_000) return;
+  lastCheckpointCloudSyncAt.set(jobId, now);
+  persistTranslateJobFilesToCloudBg(jobId, {
+    checkpointJson: JSON.stringify(checkpoint),
+  });
+}
+
 function persistJobProgressToDb(jobId: string, checkpoint: CheckpointFile, extra?: Partial<{
   status: TranslateJobRow['status'];
   phase: string;
@@ -2306,6 +2378,17 @@ function persistJobProgressToDb(jobId: string, checkpoint: CheckpointFile, extra
 
   args.push(jobId);
   db.prepare(`UPDATE translate_jobs SET ${sets.join(', ')} WHERE id = ?`).run(...args);
+
+  if (isCloudSqlActive()) {
+    const isTerminalOrPhaseChange = Boolean(extra?.status && extra.status !== 'running') || extra?.phase === 'context' || extra?.phase === 'packaging';
+    const nowMs = Date.now();
+    const prevSync = lastJobMetaCloudSyncAt.get(jobId) || 0;
+    if (isTerminalOrPhaseChange || nowMs - prevSync >= 4000) {
+      lastJobMetaCloudSyncAt.set(jobId, nowMs);
+      persistTranslateJobToCloudBg(jobId);
+    }
+  }
+
   return db.prepare('SELECT * FROM translate_jobs WHERE id = ?').get(jobId) as unknown as TranslateJobRow;
 }
 
@@ -2393,6 +2476,7 @@ async function runKiraBookTranslation(params: {
   let lastBroadcastAt = 0;
   const persistCheckpointProgress = (forceBroadcast = false) => {
     writeCheckpointAtomic(jobId, checkpoint);
+    maybeSyncCheckpointToCloud(jobId, checkpoint, forceBroadcast);
     const updated = persistJobProgressToDb(jobId, checkpoint, {
       status: 'running',
       phase: 'translating',
@@ -2516,7 +2600,7 @@ async function runKiraBookTranslation(params: {
         throw new Error(controller.cancelled ? 'JOB_CANCELLED' : 'JOB_PAUSED');
       }
 
-      const freshAccess = getDeviceActiveAccess(row.owner_device_hash);
+      const freshAccess = getDeviceActiveAccess(row.owner_device_hash, row.owner_user_id);
       if (!freshAccess.unlocked || !freshAccess.tier) {
         throw new Error('ACCESS_EXPIRED');
       }
@@ -2721,12 +2805,23 @@ async function runWithAutoResume(jobId: string): Promise<void> {
 
   try {
     const row = db.prepare('SELECT * FROM translate_jobs WHERE id = ?').get(jobId) as unknown as TranslateJobRow | undefined;
-    if (!row) return;
+    if (!row || row.status === 'completed') return;
 
-    const checkpoint = readCheckpoint(jobId);
+    const origPath = path.resolve(getJobDir(jobId), 'original.epub');
+    let checkpoint = readCheckpoint(jobId);
+    if (!checkpoint || !fs.existsSync(origPath)) {
+      await hydrateTranslateJobFilesFromCloud(jobId, {
+        includeOriginal: true,
+        includeCheckpoint: true,
+        includeCover: true,
+      });
+      checkpoint = readCheckpoint(jobId);
+    }
+
     if (!checkpoint) {
       db.prepare("UPDATE translate_jobs SET status = 'failed', phase = 'error', error_message = ?, updated_at = ? WHERE id = ?")
         .run('Translation checkpoint file is missing.', new Date().toISOString(), jobId);
+      await persistTranslateJobToCloud(jobId).catch(() => {});
       return;
     }
 
@@ -2735,13 +2830,14 @@ async function runWithAutoResume(jobId: string): Promise<void> {
       throw new Error('No readable text paragraphs were found in this EPUB file. The archive may be image-only, DRM-protected, or empty.');
     }
 
-    const activeAccess = getDeviceActiveAccess(row.owner_device_hash);
+    const activeAccess = getDeviceActiveAccess(row.owner_device_hash, row.owner_user_id);
     if (!activeAccess.unlocked || !activeAccess.tier) {
       const updated = persistJobProgressToDb(jobId, checkpoint, {
         status: 'paused',
         phase: 'paused',
         errorMessage: 'Access time expired. Enter an access code or extend time to resume from your saved checkpoint.',
       });
+      await persistTranslateJobToCloud(jobId).catch(() => {});
       broadcastJobEvent(jobId, 'paused', serializeJobSummary(updated, checkpoint));
       return;
     }
@@ -2781,6 +2877,7 @@ async function runWithAutoResume(jobId: string): Promise<void> {
       });
       checkpoint.contextReady = true;
       writeCheckpointAtomic(jobId, checkpoint);
+      maybeSyncCheckpointToCloud(jobId, checkpoint, true);
 
       const postCtxRow = persistJobProgressToDb(jobId, checkpoint, {
         status: 'running',
@@ -2815,7 +2912,7 @@ async function runWithAutoResume(jobId: string): Promise<void> {
           throw new Error(controller.cancelled ? 'JOB_CANCELLED' : 'JOB_PAUSED');
         }
 
-        const freshAccess = getDeviceActiveAccess(row.owner_device_hash);
+        const freshAccess = getDeviceActiveAccess(row.owner_device_hash, row.owner_user_id);
         if (!freshAccess.unlocked || !freshAccess.tier) {
           throw new Error('ACCESS_EXPIRED');
         }
@@ -2866,7 +2963,7 @@ async function runWithAutoResume(jobId: string): Promise<void> {
             throw new Error(controller.cancelled ? 'JOB_CANCELLED' : 'JOB_PAUSED');
           }
 
-          const stepAccess = getDeviceActiveAccess(row.owner_device_hash);
+          const stepAccess = getDeviceActiveAccess(row.owner_device_hash, row.owner_user_id);
           if (!stepAccess.unlocked || !stepAccess.tier) {
             throw new Error('ACCESS_EXPIRED');
           }
@@ -2920,6 +3017,7 @@ async function runWithAutoResume(jobId: string): Promise<void> {
           }
 
           writeCheckpointAtomic(jobId, checkpoint);
+          maybeSyncCheckpointToCloud(jobId, checkpoint, false);
           const batchRow = persistJobProgressToDb(jobId, checkpoint, {
             status: 'running',
             phase: 'translating',
@@ -2934,6 +3032,7 @@ async function runWithAutoResume(jobId: string): Promise<void> {
         if (chapter.segments.every((s) => s.translatedHtml !== null)) {
           chapter.status = 'done';
           writeCheckpointAtomic(jobId, checkpoint);
+          maybeSyncCheckpointToCloud(jobId, checkpoint, true);
           const chDoneRow = persistJobProgressToDb(jobId, checkpoint, {
             status: 'running',
             phase: 'translating',
@@ -2951,7 +3050,9 @@ async function runWithAutoResume(jobId: string): Promise<void> {
     });
     broadcastJobEvent(jobId, 'progress', serializeJobSummary(packagingRow, checkpoint));
 
-    const origPath = path.resolve(getJobDir(jobId), 'original.epub');
+    if (!fs.existsSync(origPath)) {
+      await hydrateTranslateJobFilesFromCloud(jobId, { includeOriginal: true });
+    }
     const origBuf = fs.readFileSync(origPath);
     const outEpubBuf = await exportTranslatedEpub({
       originalBuffer: origBuf,
@@ -3055,6 +3156,16 @@ async function runWithAutoResume(jobId: string): Promise<void> {
       phase: 'done',
       errorMessage: null,
     });
+    await persistTranslateJobToCloud(jobId).catch((syncErr) => {
+      console.warn('[cloudsql-sync] persist completed job warning:', syncErr instanceof Error ? syncErr.message : syncErr);
+    });
+    await persistTranslateJobFilesToCloud(jobId, {
+      checkpointJson: JSON.stringify(checkpoint),
+      outputEpub: outEpubBuf,
+    }).catch((syncErr) => {
+      console.warn('[cloudsql-sync] persist completed epub warning:', syncErr instanceof Error ? syncErr.message : syncErr);
+    });
+
     const serializedDone = serializeJobSummary(doneRow, checkpoint);
     broadcastJobEvent(jobId, 'completed', serializedDone);
 
@@ -3109,11 +3220,13 @@ async function runWithAutoResume(jobId: string): Promise<void> {
 
       if (checkpoint) {
         writeCheckpointAtomic(jobId, checkpoint);
+        maybeSyncCheckpointToCloud(jobId, checkpoint, true);
         const updated = persistJobProgressToDb(jobId, checkpoint, {
           status: nextStatus,
           phase: nextStatus,
           errorMessage: msg === 'ACCESS_EXPIRED' ? friendlyMsg : null,
         });
+        await persistTranslateJobToCloud(jobId).catch(() => {});
         broadcastJobEvent(jobId, nextStatus === 'cancelled' ? 'cancelled' : 'paused', {
           ...serializeJobSummary(updated, checkpoint),
           reason: friendlyMsg,
@@ -3127,6 +3240,7 @@ async function runWithAutoResume(jobId: string): Promise<void> {
         if (ch.status === 'translating') ch.status = 'pending';
       }
       writeCheckpointAtomic(jobId, checkpoint);
+      maybeSyncCheckpointToCloud(jobId, checkpoint, true);
       const errRow = persistJobProgressToDb(jobId, checkpoint, {
         status: 'paused',
         phase: 'paused',
@@ -3134,10 +3248,13 @@ async function runWithAutoResume(jobId: string): Promise<void> {
           ? msg
           : `Auto-paused after retries (${msg}). Your chapter progress is saved—press Resume anytime.`,
       });
+      await persistTranslateJobToCloud(jobId).catch(() => {});
       broadcastJobEvent(jobId, 'paused', serializeJobSummary(errRow, checkpoint));
     }
   } finally {
     activeJobControllers.delete(jobId);
+    lastJobMetaCloudSyncAt.delete(jobId);
+    lastCheckpointCloudSyncAt.delete(jobId);
   }
 }
 
@@ -3166,6 +3283,7 @@ async function cleanupExpiredBackblazeFiles(): Promise<void> {
              b2_cloud_status = 'expired', updated_at = ?
          WHERE id = ?`
       ).run(new Date().toISOString(), item.id);
+      persistTranslateJobToCloudBg(item.id);
 
       const outPath = path.resolve(getJobDir(item.id), 'output.epub');
       if (fs.existsSync(outPath)) {
@@ -3177,24 +3295,34 @@ async function cleanupExpiredBackblazeFiles(): Promise<void> {
   }
 }
 
-// Auto-resume interrupted 'running' jobs whose access code is still active, otherwise pause cleanly
-try {
-  const runningRows = db
-    .prepare("SELECT id, owner_device_hash FROM translate_jobs WHERE status = 'running'")
-    .all() as Array<{ id: string; owner_device_hash: string }>;
+// Auto-resume interrupted 'running' jobs after Cloud SQL hydration completes, otherwise pause cleanly
+export async function resumeInterruptedTranslateJobsOnBoot(): Promise<void> {
+  try {
+    const runningRows = db
+      .prepare("SELECT id, owner_device_hash, owner_user_id FROM translate_jobs WHERE status = 'running'")
+      .all() as Array<{ id: string; owner_device_hash: string; owner_user_id: string | null }>;
 
-  for (const r of runningRows) {
-    const acc = getDeviceActiveAccess(r.owner_device_hash);
-    if (acc.unlocked && acc.tier) {
-      setTimeout(() => {
-        void runWithAutoResume(r.id);
-      }, 2500).unref();
-    } else {
-      db.prepare("UPDATE translate_jobs SET status = 'paused', phase = 'paused' WHERE id = ?").run(r.id);
+    for (const r of runningRows) {
+      const acc = getDeviceActiveAccess(r.owner_device_hash, r.owner_user_id);
+      if (acc.unlocked && acc.tier) {
+        await hydrateTranslateJobFilesFromCloud(r.id, {
+          includeOriginal: true,
+          includeCheckpoint: true,
+          includeCover: true,
+        }).catch(() => false);
+        setTimeout(() => {
+          void runWithAutoResume(r.id);
+        }, 1200).unref();
+      } else {
+        db.prepare(
+          "UPDATE translate_jobs SET status = 'paused', phase = 'paused', updated_at = ? WHERE id = ?"
+        ).run(new Date().toISOString(), r.id);
+        await persistTranslateJobToCloud(r.id).catch(() => {});
+      }
     }
+  } catch (err) {
+    console.warn('[translate] Boot resume warning:', err instanceof Error ? err.message : err);
   }
-} catch {
-  // Ignore on first boot
 }
 
 // Schedule periodic Backblaze B2 retention cleanup (7 days Basic / 30 days Premium)
@@ -3301,6 +3429,21 @@ async function createJobFromEpubBuffer(params: {
   );
 
   const row = db.prepare('SELECT * FROM translate_jobs WHERE id = ?').get(jobId) as unknown as TranslateJobRow;
+
+  if (isCloudSqlActive()) {
+    await persistTranslateJobToCloud(jobId).catch((err) => {
+      console.warn('[cloudsql-sync] persist new translate job warning:', err instanceof Error ? err.message : err);
+    });
+    await persistTranslateJobFilesToCloud(jobId, {
+      originalEpub: params.buffer,
+      checkpointJson: JSON.stringify(checkpoint),
+      coverBin: parsed.coverData || undefined,
+      coverMime: parsed.coverMime || undefined,
+    }).catch((err) => {
+      console.warn('[cloudsql-sync] persist new translate files warning:', err instanceof Error ? err.message : err);
+    });
+  }
+
   return serializeJobSummary(row, checkpoint);
 }
 
@@ -3312,9 +3455,13 @@ export function createTranslateRouter(): express.Router {
     next();
   });
 
-  router.get('/session', (req, res) => {
+  router.get('/session', async (req, res) => {
     const deviceHash = getOrProvisionDeviceHash(req, res);
-    const access = getDeviceActiveAccess(deviceHash);
+    const userId = await getAuthenticatedUserId(req);
+    if (isCloudSqlActive()) {
+      await syncTranslateDataFromCloud();
+    }
+    const access = getDeviceActiveAccess(deviceHash, userId);
     res.json(access);
   });
 
@@ -3380,8 +3527,8 @@ export function createTranslateRouter(): express.Router {
         return;
       }
       // Already active on this device
-      const access = getDeviceActiveAccess(deviceHash);
-      broadcastDeviceAccessEvent(deviceHash);
+      const access = getDeviceActiveAccess(deviceHash, currentUserId);
+      broadcastDeviceAccessEvent(deviceHash, currentUserId);
       res.json({ ok: true, access });
       return;
     }
@@ -3395,6 +3542,7 @@ export function createTranslateRouter(): express.Router {
            redeemed_at = ?, expires_at = ?, updated_at = ?
        WHERE id = ?`
     ).run(deviceHash, currentUserId, ipHash, nowIso, expiresAtIso, nowIso, row.id);
+    persistTranslateCodeToCloudBg(row.id);
 
     if (row.assigned_user_id) {
       const cooldownUntilIso = new Date(nowMs + FREE_POOP_COOLDOWN_MS).toISOString();
@@ -3407,6 +3555,13 @@ export function createTranslateRouter(): express.Router {
              ip_hash = COALESCE(ip_hash, ?)
          WHERE code_id = ?`
       ).run(nowIso, cooldownUntilIso, deviceHash, ipHash, row.id);
+
+      const claimRow = db
+        .prepare('SELECT id FROM translate_poop_daily_claims WHERE code_id = ? LIMIT 1')
+        .get(row.id) as { id?: string } | undefined;
+      if (claimRow?.id) {
+        persistTranslateDailyClaimToCloudBg(claimRow.id);
+      }
 
       recordFreeCooldownLedger({
         userId: targetUserId,
@@ -3426,8 +3581,8 @@ export function createTranslateRouter(): express.Router {
       }).catch(() => {});
     }
 
-    const access = getDeviceActiveAccess(deviceHash);
-    broadcastDeviceAccessEvent(deviceHash);
+    const access = getDeviceActiveAccess(deviceHash, currentUserId);
+    broadcastDeviceAccessEvent(deviceHash, currentUserId);
     res.json({ ok: true, access });
   });
 
@@ -3437,6 +3592,9 @@ export function createTranslateRouter(): express.Router {
     if (!userId) {
       res.status(401).json({ error: 'Sign in required to view your daily Poop💩 (beta) key.' });
       return;
+    }
+    if (isCloudSqlActive()) {
+      await syncTranslateDataFromCloud();
     }
     const ctx = extractTranslateClientContext(req);
     res.json(getDailyPoopKeyStatus(userId, ctx));
@@ -3454,6 +3612,9 @@ export function createTranslateRouter(): express.Router {
         return;
       }
 
+      if (isCloudSqlActive()) {
+        await syncTranslateDataFromCloud();
+      }
       const ctx = extractTranslateClientContext(req, res);
       const result = claimOrGetDailyPoopKey(userId, ctx);
       try {
@@ -3470,8 +3631,9 @@ export function createTranslateRouter(): express.Router {
   );
 
   // Device-scoped SSE stream for live access-code countdown sync (+Time updates)
-  router.get('/access-events', (req, res) => {
+  router.get('/access-events', async (req, res) => {
     const deviceHash = getOrProvisionDeviceHash(req, res);
+    const userId = await getAuthenticatedUserId(req);
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
@@ -3484,7 +3646,7 @@ export function createTranslateRouter(): express.Router {
     }
     set.add(res);
 
-    sendSseEvent(res, 'timer', getDeviceActiveAccess(deviceHash));
+    sendSseEvent(res, 'timer', getDeviceActiveAccess(deviceHash, userId));
 
     const heartbeat = setInterval(() => {
       sendSseEvent(res, 'ping', { t: Date.now() });
@@ -3500,6 +3662,10 @@ export function createTranslateRouter(): express.Router {
   router.get('/jobs', async (req, res) => {
     const deviceHash = getOrProvisionDeviceHash(req, res);
     const userId = await getAuthenticatedUserId(req);
+
+    if (isCloudSqlActive()) {
+      await syncTranslateDataFromCloud();
+    }
 
     const rows = (
       userId
@@ -3589,7 +3755,7 @@ export function createTranslateRouter(): express.Router {
       res.status(404).json({ error: 'Translation job not found.' });
       return;
     }
-    const checkpoint = readCheckpoint(owned.row.id);
+    const checkpoint = await readCheckpointWithCloudHydration(owned.row.id);
     res.json({ job: serializeJobSummary(owned.row, checkpoint) });
   });
 
@@ -3602,6 +3768,12 @@ export function createTranslateRouter(): express.Router {
     const jobDir = getJobDir(owned.row.id);
     const binPath = path.resolve(jobDir, 'cover.bin');
     const mimePath = path.resolve(jobDir, 'cover.mime');
+    if (!fs.existsSync(binPath)) {
+      await hydrateTranslateJobFilesFromCloud(owned.row.id, {
+        includeCheckpoint: false,
+        includeCover: true,
+      });
+    }
     if (!fs.existsSync(binPath)) {
       res.status(404).json({ error: 'Cover not found.' });
       return;
@@ -3618,7 +3790,7 @@ export function createTranslateRouter(): express.Router {
       res.status(404).json({ error: 'Translation job not found.' });
       return;
     }
-    const checkpoint = readCheckpoint(owned.row.id);
+    const checkpoint = await readCheckpointWithCloudHydration(owned.row.id);
     const idx = Number.parseInt(req.params.chapterIndex, 10);
     if (!checkpoint || !Number.isFinite(idx) || idx < 0 || idx >= checkpoint.chapters.length) {
       res.status(404).json({ error: 'Chapter not found.' });
@@ -3679,8 +3851,11 @@ export function createTranslateRouter(): express.Router {
       'UPDATE translate_jobs SET owner_user_id = ?, source_language = ?, target_language = ?, mode = ?, updated_at = ? WHERE id = ?'
     ).run(nextOwnerUserId, nextSource, nextTarget, nextMode, new Date().toISOString(), owned.row.id);
 
+    await persistTranslateJobToCloud(owned.row.id).catch(() => {});
+
     const updated = db.prepare('SELECT * FROM translate_jobs WHERE id = ?').get(owned.row.id) as unknown as TranslateJobRow;
-    res.json({ job: serializeJobSummary(updated, readCheckpoint(owned.row.id)) });
+    const checkpoint = await readCheckpointWithCloudHydration(owned.row.id);
+    res.json({ job: serializeJobSummary(updated, checkpoint) });
   });
 
   router.post('/jobs/:jobId/start', async (req, res) => {
@@ -3690,7 +3865,8 @@ export function createTranslateRouter(): express.Router {
       return;
     }
 
-    const access = getDeviceActiveAccess(owned.ownerHash);
+    const nextOwnerUserId = owned.row.owner_user_id || owned.userId || null;
+    const access = getDeviceActiveAccess(owned.ownerHash, nextOwnerUserId);
     if (!access.unlocked || !access.tier) {
       res.status(403).json({
         error: 'Access locked. Please redeem an active time-limited access code first.',
@@ -3726,11 +3902,16 @@ export function createTranslateRouter(): express.Router {
         : owned.row.source_language || 'auto';
 
     if (owned.row.status === 'completed') {
-      res.json({ job: serializeJobSummary(owned.row, readCheckpoint(owned.row.id)) });
+      const checkpoint = await readCheckpointWithCloudHydration(owned.row.id);
+      res.json({ job: serializeJobSummary(owned.row, checkpoint) });
       return;
     }
 
-    const nextOwnerUserId = owned.row.owner_user_id || owned.userId || null;
+    await hydrateTranslateJobFilesFromCloud(owned.row.id, {
+      includeOriginal: true,
+      includeCheckpoint: true,
+      includeCover: true,
+    });
 
     db.prepare(
       `UPDATE translate_jobs
@@ -3739,10 +3920,13 @@ export function createTranslateRouter(): express.Router {
        WHERE id = ?`
     ).run(nextOwnerUserId, selectedMode, targetLang, sourceLang, access.tier, new Date().toISOString(), owned.row.id);
 
+    await persistTranslateJobToCloud(owned.row.id).catch(() => {});
+
     const updated = db.prepare('SELECT * FROM translate_jobs WHERE id = ?').get(owned.row.id) as unknown as TranslateJobRow;
+    const checkpoint = await readCheckpointWithCloudHydration(owned.row.id);
     void runWithAutoResume(owned.row.id);
 
-    res.json({ job: serializeJobSummary(updated, readCheckpoint(owned.row.id)) });
+    res.json({ job: serializeJobSummary(updated, checkpoint) });
   });
 
   router.post('/jobs/:jobId/pause', async (req, res) => {
@@ -3759,9 +3943,11 @@ export function createTranslateRouter(): express.Router {
         new Date().toISOString(),
         owned.row.id
       );
+      persistTranslateJobToCloudBg(owned.row.id);
     }
     const updated = db.prepare('SELECT * FROM translate_jobs WHERE id = ?').get(owned.row.id) as unknown as TranslateJobRow;
-    res.json({ job: serializeJobSummary(updated, readCheckpoint(owned.row.id)) });
+    const checkpoint = await readCheckpointWithCloudHydration(owned.row.id);
+    res.json({ job: serializeJobSummary(updated, checkpoint) });
   });
 
   router.post('/jobs/:jobId/cancel', async (req, res) => {
@@ -3778,9 +3964,11 @@ export function createTranslateRouter(): express.Router {
         new Date().toISOString(),
         owned.row.id
       );
+      persistTranslateJobToCloudBg(owned.row.id);
     }
     const updated = db.prepare('SELECT * FROM translate_jobs WHERE id = ?').get(owned.row.id) as unknown as TranslateJobRow;
-    res.json({ job: serializeJobSummary(updated, readCheckpoint(owned.row.id)) });
+    const checkpoint = await readCheckpointWithCloudHydration(owned.row.id);
+    res.json({ job: serializeJobSummary(updated, checkpoint) });
   });
 
   router.delete('/jobs/:jobId', async (req, res) => {
@@ -3797,6 +3985,7 @@ export function createTranslateRouter(): express.Router {
     }
 
     db.prepare('DELETE FROM translate_jobs WHERE id = ?').run(owned.row.id);
+    await removeTranslateJobFromCloud(owned.row.id);
     const dir = getJobDir(owned.row.id);
     if (fs.existsSync(dir)) {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -3824,7 +4013,7 @@ export function createTranslateRouter(): express.Router {
     }
     set.add(res);
 
-    const checkpoint = readCheckpoint(jobId);
+    const checkpoint = await readCheckpointWithCloudHydration(jobId);
     sendSseEvent(res, 'snapshot', serializeJobSummary(owned.row, checkpoint));
 
     const heartbeat = setInterval(() => {
@@ -3846,6 +4035,10 @@ export function createTranslateRouter(): express.Router {
     let row: TranslateJobRow | undefined = owned?.row;
     if (!row && dlParam && /^[a-zA-Z0-9_-]{8,64}$/.test(jobId) && verifyCloudDownloadToken(jobId, dlParam)) {
       row = db.prepare('SELECT * FROM translate_jobs WHERE id = ?').get(jobId) as TranslateJobRow | undefined;
+      if (!row && isCloudSqlActive()) {
+        await syncTranslateDataFromCloud(true);
+        row = db.prepare('SELECT * FROM translate_jobs WHERE id = ?').get(jobId) as TranslateJobRow | undefined;
+      }
     }
 
     if (!row) {
@@ -3879,7 +4072,24 @@ export function createTranslateRouter(): express.Router {
       return;
     }
 
-    // 2. Fetch directly from Backblaze B2 private storage if local file was evicted/restarted
+    // 2. Restore translated EPUB (or checkpoint + original) from Cloud SQL persistent storage
+    if (isCloudSqlActive()) {
+      await hydrateTranslateJobFilesFromCloud(row.id, {
+        includeOutput: true,
+        includeCheckpoint: true,
+        includeOriginal: true,
+      });
+      if (fs.existsSync(outPath)) {
+        const stat = fs.statSync(outPath);
+        res.setHeader('Content-Type', 'application/epub+zip');
+        res.setHeader('Content-Disposition', `attachment; filename="${outName}"`);
+        res.setHeader('Content-Length', String(stat.size));
+        res.sendFile(outPath);
+        return;
+      }
+    }
+
+    // 3. Fetch directly from Backblaze B2 private storage if configured
     if (row.b2_file_id && isB2Configured()) {
       try {
         const b2Res = await downloadFileFromB2ById(row.b2_file_id);
@@ -3897,8 +4107,8 @@ export function createTranslateRouter(): express.Router {
       }
     }
 
-    // 3. Fallback: re-assemble from original.epub + checkpoint.json if present
-    const checkpoint = readCheckpoint(row.id);
+    // 4. Fallback: re-assemble from original.epub + checkpoint.json if present
+    const checkpoint = await readCheckpointWithCloudHydration(row.id);
     const origPath = path.resolve(jobDir, 'original.epub');
     if (!checkpoint || !fs.existsSync(origPath)) {
       res.status(404).json({ error: 'Translated EPUB file is no longer available.' });
@@ -3915,7 +4125,9 @@ export function createTranslateRouter(): express.Router {
         chapters: checkpoint.chapters,
         translatedTitle: checkpoint.bookContext.translatedTitle,
       });
+      fs.mkdirSync(jobDir, { recursive: true });
       fs.writeFileSync(outPath, epubBuffer);
+      persistTranslateJobFilesToCloudBg(row.id, { outputEpub: epubBuffer });
 
       res.setHeader('Content-Type', 'application/epub+zip');
       res.setHeader('Content-Disposition', `attachment; filename="${outName}"`);
@@ -4011,13 +4223,14 @@ function recordFreeCooldownLedger(params: {
   cooldownUntilIso: string;
   createdAtIso?: string;
 }): void {
+  const id = crypto.randomUUID();
   const createdAt = params.createdAtIso || new Date().toISOString();
   db.prepare(
     `INSERT INTO translate_free_cooldowns (
       id, user_id, device_hash, ip_hash, code_id, action_type, cooldown_until, created_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
-    crypto.randomUUID(),
+    id,
     params.userId,
     params.deviceHash || null,
     params.ipHash || null,
@@ -4026,6 +4239,7 @@ function recordFreeCooldownLedger(params: {
     params.cooldownUntilIso,
     createdAt
   );
+  persistTranslateCooldownToCloudBg(id);
 }
 
 function getProfileAntiLaunderHashes(userId: string): {
@@ -4376,6 +4590,9 @@ export function claimOrGetDailyPoopKey(
 
     db.exec('COMMIT');
 
+    persistTranslateCodeToCloudBg(codeId);
+    persistTranslateDailyClaimToCloudBg(claimId);
+
     void rememberFactDirect({
       userId,
       kind: 'event',
@@ -4522,6 +4739,7 @@ export function createKhuljasimsimTranslateRouter(): express.Router {
         codeStr = generateHumanReadableCode();
       }
       insert.run(id, codeStr, tier, durationMinutes, label, status, now, now);
+      persistTranslateCodeToCloudBg(id);
       const row = db.prepare('SELECT * FROM translate_access_codes WHERE id = ?').get(id) as unknown as TranslateCodeRow;
       created.push(serializeAdminCode(row));
     }
@@ -4574,9 +4792,10 @@ export function createKhuljasimsimTranslateRouter(): express.Router {
        SET status = ?, duration_minutes = ?, expires_at = ?, label = ?, updated_at = ?
        WHERE id = ?`
     ).run(nextStatus, nextDuration, nextExpires, nextLabel, nowIso, row.id);
+    persistTranslateCodeToCloudBg(row.id);
 
     if (row.redeemed_by_device_hash) {
-      broadcastDeviceAccessEvent(row.redeemed_by_device_hash);
+      broadcastDeviceAccessEvent(row.redeemed_by_device_hash, row.redeemed_by_user_id);
     }
 
     const updated = db
@@ -4596,8 +4815,9 @@ export function createKhuljasimsimTranslateRouter(): express.Router {
     }
 
     db.prepare('DELETE FROM translate_access_codes WHERE id = ?').run(row.id);
+    removeTranslateCodeFromCloudBg(row.id);
     if (row.redeemed_by_device_hash) {
-      broadcastDeviceAccessEvent(row.redeemed_by_device_hash);
+      broadcastDeviceAccessEvent(row.redeemed_by_device_hash, row.redeemed_by_user_id);
     }
     res.json({ ok: true });
   });
