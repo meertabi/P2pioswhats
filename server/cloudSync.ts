@@ -113,14 +113,16 @@ async function ensureCloudSqlAdditiveSchema(): Promise<void> {
     for (const alterSql of neededAlters) {
       await pgDb.execute(sql.raw(alterSql));
     }
-    await pgDb.execute(
-      sql.raw(`CREATE TABLE IF NOT EXISTS miko_voice_usage (
-        user_id text NOT NULL,
-        day text NOT NULL,
-        seconds integer NOT NULL DEFAULT 0,
-        PRIMARY KEY (user_id, day)
-      );`)
-    );
+    if (!existingCols.has('miko_voice_usage.user_id')) {
+      await pgDb.execute(
+        sql.raw(`CREATE TABLE IF NOT EXISTS miko_voice_usage (
+          user_id text NOT NULL,
+          day text NOT NULL,
+          seconds integer NOT NULL DEFAULT 0,
+          PRIMARY KEY (user_id, day)
+        );`)
+      );
+    }
   } catch (err) {
     console.warn('[cloudsql-sync] additive schema check warning:', err instanceof Error ? err.message : err);
   }

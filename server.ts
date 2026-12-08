@@ -12,15 +12,20 @@ import { attachWebSocketServer } from './server/ws.ts';
 import { attachMikoVoiceServer } from './server/mikoVoice.ts';
 
 async function startServer() {
-  await ensureCloudSqlHydrated().catch((err) => {
-    console.warn('[startup] Cloud SQL hydration warning:', err instanceof Error ? err.message : err);
-  });
-  await ensureCompanionProfile().catch((err) => {
-    console.warn('[startup] Companion profile warning:', err instanceof Error ? err.message : err);
-  });
-  void resumeInterruptedTranslateJobsOnBoot().catch((err) => {
-    console.warn('[startup] Translate resume warning:', err instanceof Error ? err.message : err);
-  });
+  void ensureCloudSqlHydrated()
+    .catch((err) => {
+      console.warn('[startup] Cloud SQL hydration warning:', err instanceof Error ? err.message : err);
+    })
+    .then(() =>
+      ensureCompanionProfile().catch((err) => {
+        console.warn('[startup] Companion profile warning:', err instanceof Error ? err.message : err);
+      })
+    )
+    .then(() =>
+      resumeInterruptedTranslateJobsOnBoot().catch((err) => {
+        console.warn('[startup] Translate resume warning:', err instanceof Error ? err.message : err);
+      })
+    );
 
   const app = express();
   const port = Number(process.env.PORT) || 3000;

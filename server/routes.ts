@@ -514,6 +514,11 @@ export function createApiRouter(): express.Router {
   const router = express.Router();
   startMeteredTurnUsagePoller(broadcastPlatformUpdate);
 
+  // Public health endpoint (must respond immediately for Cloud Run / startup probes)
+  router.get('/health', (_req, res) => {
+    res.json({ ok: true, service: 'p2p chats', timestamp: new Date().toISOString() });
+  });
+
   // Explicit HTTP 404 block on /api/admin/* (admin console lives strictly at /khuljasimsim)
   router.use('/admin', (_req, res) => {
     res.status(404).json({ error: 'Not found.' });
@@ -553,11 +558,6 @@ export function createApiRouter(): express.Router {
       return;
     }
     res.sendFile(resolved);
-  });
-
-  // Public health & platform limits
-  router.get('/health', (_req, res) => {
-    res.json({ ok: true, service: 'p2p chats', timestamp: new Date().toISOString() });
   });
 
   // Miko memory (GBrain) status — no token, safe for the admin dashboard
