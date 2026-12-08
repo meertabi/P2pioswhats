@@ -31,6 +31,12 @@ export interface PlatformSettingsState {
   maintenanceMode: boolean;
   pwaInstallEnabled: boolean;
   p2pBuddyEnabled: boolean;
+  mikoVoiceEnabled: boolean;
+  mikoVoiceDailyMinutes: number;
+  mikoVoiceMaxCallMinutes: number;
+  mikoVoiceSilenceSeconds: number;
+  mikoVoicePitchEn: number;
+  mikoVoicePitchOther: number;
   voiceCallsEnabled: boolean;
   turnRelayEnabled: boolean;
   turnWarn80Enabled: boolean;
@@ -107,6 +113,13 @@ function parseNum(raw: string | undefined, fallback: number, min: number, max: n
   return Math.max(min, Math.min(max, Math.floor(n)));
 }
 
+function parseFloatClamped(raw: string | undefined, fallback: number, min: number, max: number): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  const clamped = Math.max(min, Math.min(max, n));
+  return Math.round(clamped * 100) / 100;
+}
+
 export function isSupabaseConfigured(): boolean {
   // Supabase intentionally turned off while Cloud SQL + Firebase handle accounts, chats & files
   return (
@@ -153,6 +166,12 @@ export function getPlatformConfig(): PlatformSettingsState {
     maintenanceMode: parseBool(map.get('maintenance_mode'), false),
     pwaInstallEnabled: parseBool(map.get('pwa_install_enabled'), true),
     p2pBuddyEnabled: parseBool(map.get('p2p_buddy_enabled'), true),
+    mikoVoiceEnabled: parseBool(map.get('miko_voice_enabled'), true),
+    mikoVoiceDailyMinutes: parseNum(map.get('miko_voice_daily_minutes'), 10, 0, 600),
+    mikoVoiceMaxCallMinutes: parseNum(map.get('miko_voice_max_call_minutes'), 10, 1, 60),
+    mikoVoiceSilenceSeconds: parseNum(map.get('miko_voice_silence_seconds'), 30, 10, 120),
+    mikoVoicePitchEn: parseFloatClamped(map.get('miko_voice_pitch_en'), 1.12, 1.0, 1.25),
+    mikoVoicePitchOther: parseFloatClamped(map.get('miko_voice_pitch_other'), 1.06, 1.0, 1.25),
     voiceCallsEnabled: parseBool(map.get('voice_calls_enabled'), true),
     turnRelayEnabled: parseBool(map.get('turn_relay_enabled'), true),
     turnWarn80Enabled: parseBool(map.get('turn_warn_80_enabled'), true),

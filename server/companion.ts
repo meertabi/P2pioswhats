@@ -871,6 +871,32 @@ async function emitCompanionTextMessage(params: {
   });
 }
 
+export function getUserTimeOfDayLabel(date = new Date()): 'morning' | 'afternoon' | 'evening' | 'late night' {
+  const hour = date.getHours();
+  return hour >= 5 && hour < 12
+    ? 'morning'
+    : hour >= 12 && hour < 17
+      ? 'afternoon'
+      : hour >= 17 && hour < 22
+        ? 'evening'
+        : 'late night';
+}
+
+export async function insertCompanionCallLogMessage(params: {
+  userId: string;
+  text: string;
+}): Promise<void> {
+  const convId = await ensureCompanionConversationForUser(params.userId);
+  if (!convId) return;
+
+  await emitCompanionTextMessage({
+    conversationId: convId,
+    userId: params.userId,
+    replyText: params.text,
+    emotion: 'happy',
+  });
+}
+
 export async function deliverDailyPoopKeyMessageToUser(
   userId: string,
   status: DailyPoopKeyStatus

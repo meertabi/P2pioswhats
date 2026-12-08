@@ -458,6 +458,12 @@ const defaultSettings: [string, string][] = [
   ['maintenance_mode', 'false'],
   ['pwa_install_enabled', 'true'],
   ['p2p_buddy_enabled', 'true'],
+  ['miko_voice_enabled', 'true'],
+  ['miko_voice_daily_minutes', '10'],
+  ['miko_voice_max_call_minutes', '10'],
+  ['miko_voice_silence_seconds', '30'],
+  ['miko_voice_pitch_en', '1.12'],
+  ['miko_voice_pitch_other', '1.06'],
   ['free_storage_quota_mb', '900'],
   ['free_max_file_size_mb', '10'],
   ['premium_max_file_size_mb', '5120'],
@@ -749,4 +755,14 @@ ensureColumn('translate_poop_daily_claims', 'device_hash', 'TEXT');
 ensureColumn('translate_poop_daily_claims', 'ip_hash', 'TEXT');
 ensureColumn('translate_poop_daily_claims', 'redeemed_at', 'TEXT');
 ensureColumn('translate_poop_daily_claims', 'cooldown_until', 'TEXT');
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS miko_voice_usage (
+    user_id TEXT NOT NULL,
+    day TEXT NOT NULL,
+    seconds INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(user_id, day)
+  );
+  CREATE INDEX IF NOT EXISTS idx_miko_voice_usage_day ON miko_voice_usage(day);
+`);
 

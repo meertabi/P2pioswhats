@@ -16,6 +16,7 @@ import {
   encryptionPublicKeys,
   messageReactions,
   messages,
+  mikoVoiceUsage,
   pinnedChats,
   platformSettings,
   profiles,
@@ -112,6 +113,14 @@ async function ensureCloudSqlAdditiveSchema(): Promise<void> {
     for (const alterSql of neededAlters) {
       await pgDb.execute(sql.raw(alterSql));
     }
+    await pgDb.execute(
+      sql.raw(`CREATE TABLE IF NOT EXISTS miko_voice_usage (
+        user_id text NOT NULL,
+        day text NOT NULL,
+        seconds integer NOT NULL DEFAULT 0,
+        PRIMARY KEY (user_id, day)
+      );`)
+    );
   } catch (err) {
     console.warn('[cloudsql-sync] additive schema check warning:', err instanceof Error ? err.message : err);
   }
@@ -239,6 +248,7 @@ export async function ensureCloudSqlHydrated(forceMerge = false): Promise<void> 
           pgTranslateClaims,
           pgTranslateCooldowns,
           pgTranslateJobs,
+          pgMikoVoiceUsage,
         ] = await Promise.all([
           pgDb.select().from(platformSettings),
           pgDb.select().from(adminCredentials),
@@ -263,6 +273,7 @@ export async function ensureCloudSqlHydrated(forceMerge = false): Promise<void> 
           pgDb.select().from(translatePoopDailyClaims),
           pgDb.select().from(translateFreeCooldowns),
           pgDb.select().from(translateJobs),
+          pgDb.select().from(mikoVoiceUsage).catch(() => []),
         ]);
 
         if (
@@ -628,6 +639,14 @@ export async function ensureCloudSqlHydrated(forceMerge = false): Promise<void> 
             r.createdAt,
             r.updatedAt
           );
+        }
+
+        const stmtMikoVoice = db.prepare(
+          `INSERT INTO miko_voice_usage (user_id, day, seconds) VALUES (?, ?, ?)
+           ON CONFLICT(user_id, day) DO UPDATE SET seconds = MAX(miko_voice_usage.seconds, excluded.seconds)`
+        );
+        for (const r of pgMikoVoiceUsage) {
+          stmtMikoVoice.run(r.userId, r.day, Number(r.seconds || 0));
         }
 
         const exclusivesCatalogSetting = pgSettings.find((s) => s.key === EXCLUSIVES_CATALOG_KEY);
@@ -2984,3 +3003,29 @@ export async function syncTranslateDataFromCloud(force = false): Promise<void> {
     console.warn('[cloudsql-sync] sync translate data warning:', err instanceof Error ? err.message : err);
   }
 }
+
+export async function persistMikoVoiceUsageToCloud(userId: string, day: string): Promise<void> {
+  if (!pgDb) return;
+  const r = db
+    .prepare('SELECT user_id, day, seconds FROM miko_voice_usage WHERE user_id = ? AND day = ?')
+    .get(userId, day) as { user_id: string; day: string; seconds: number } | undefined;
+  if (!r) return;
+  await pgDb
+    .insert(mikoVoiceUsage)
+    .values({
+      userId: r.user_id,
+      day: r.day,
+      seconds: Number(r.seconds || 0),
+    })
+    .onConflictDoUpdate({
+      target: [mikoVoiceUsage.userId, mikoVoiceUsage.day],
+      set: {
+        seconds: Number(r.seconds || 0),
+      },
+    });
+}
+
+export function persistMikoVoiceUsageToCloudBg(userId: string, day: string): void {
+  runCloudSyncBg(() => persistMikoVoiceUsageToCloud(userId, day));
+}
+

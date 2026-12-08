@@ -37,6 +37,7 @@ import type {
   AdminReportItem,
   AdminStorageOverview,
   AdminUserItem,
+  MikoVoiceAdminStats,
   VerificationBadge,
 } from '../types/index.ts';
 import { adminApiRequest, getAdminToken, setAdminToken } from '../lib/api.ts';
@@ -130,6 +131,7 @@ interface OverviewPayload {
   activitySeries: { day: string; count: number }[];
   registrationSeries: { day: string; count: number }[];
   platformSettings: AdminPlatformSettings;
+  mikoVoiceStats?: MikoVoiceAdminStats;
 }
 
 const DEFAULT_SETTINGS_FORM: AdminPlatformSettings = {
@@ -155,6 +157,12 @@ const DEFAULT_SETTINGS_FORM: AdminPlatformSettings = {
   maintenanceMode: false,
   pwaInstallEnabled: true,
   p2pBuddyEnabled: true,
+  mikoVoiceEnabled: true,
+  mikoVoiceDailyMinutes: 10,
+  mikoVoiceMaxCallMinutes: 10,
+  mikoVoiceSilenceSeconds: 30,
+  mikoVoicePitchEn: 1.12,
+  mikoVoicePitchOther: 1.06,
   voiceCallsEnabled: true,
   turnRelayEnabled: true,
   turnWarn80Enabled: true,
@@ -342,6 +350,11 @@ const SETTINGS_TOGGLE_GROUPS: { title: string; subtitle: string; items: ToggleGr
         key: 'p2pBuddyEnabled',
         label: 'P2P Buddy – Miko (Beta)',
         hint: 'Enable the interactive 3D animated Miko companion and Groq AI chat inside p2p chats for users.',
+      },
+      {
+        key: 'mikoVoiceEnabled',
+        label: 'Miko voice calls',
+        hint: 'Allow users to place live AI voice calls with Miko inside the Miko chat.',
       },
       {
         key: 'maintenanceMode',
@@ -2902,6 +2915,182 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                   </div>
                 </div>
               ))}
+            </div>
+
+            {/* Miko Voice Calls Settings Panel */}
+            <div className="p-6 rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-slate-800 space-y-5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="flex items-center gap-3 min-w-0">
+                  <img
+                    src="/buddy/avatar.jpg"
+                    alt="Miko"
+                    className="w-11 h-11 object-cover shrink-0 rounded-xl bg-slate-50 dark:bg-[#202C33]"
+                  />
+                  <div className="min-w-0">
+                    <h2 className="text-sm font-display font-semibold text-slate-900 dark:text-white">
+                      Miko voice calls
+                    </h2>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Configure daily limits, auto-silence hangup, and voice pitch for live AI calls with Miko.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-3 shrink-0">
+                  <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                    Miko voice calls
+                  </span>
+                  <AdminSwitch
+                    checked={Boolean(settingsForm.mikoVoiceEnabled)}
+                    ariaLabel="Miko voice calls"
+                    onChange={(next) =>
+                      setSettingsForm((s) => ({
+                        ...s,
+                        mikoVoiceEnabled: next,
+                      }))
+                    }
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#202C33] border border-slate-200/80 dark:border-slate-700/70 flex items-center justify-between gap-2">
+                  <span className="text-xs text-slate-600 dark:text-slate-300">Deepgram key:</span>
+                  <span
+                    className={`px-2 py-0.5 rounded-md font-mono font-semibold text-[11px] ${
+                      overview?.mikoVoiceStats?.configured
+                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                    }`}
+                  >
+                    {overview?.mikoVoiceStats?.configured ? 'configured' : 'missing'}
+                  </span>
+                </div>
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#202C33] border border-slate-200/80 dark:border-slate-700/70 flex items-center justify-between gap-2">
+                  <span className="text-xs text-slate-600 dark:text-slate-300">Calls active now:</span>
+                  <span className="font-mono font-bold text-sm text-slate-900 dark:text-white">
+                    {overview?.mikoVoiceStats?.activeCallsCount ?? 0}
+                  </span>
+                </div>
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#202C33] border border-slate-200/80 dark:border-slate-700/70 flex items-center justify-between gap-2">
+                  <span className="text-xs text-slate-600 dark:text-slate-300">
+                    Minutes used today (all users):
+                  </span>
+                  <span className="font-mono font-bold text-sm text-slate-900 dark:text-white">
+                    {overview?.mikoVoiceStats?.minutesUsedTodayAllUsers ?? 0}
+                  </span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div className="space-y-1">
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300">
+                    Daily minutes per user (0 = unlimited)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={600}
+                    value={settingsForm.mikoVoiceDailyMinutes}
+                    onChange={(e) =>
+                      setSettingsForm((s) => ({
+                        ...s,
+                        mikoVoiceDailyMinutes: Number(e.target.value),
+                      }))
+                    }
+                    className="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-[#202C33] border border-slate-200 dark:border-slate-700 text-sm font-mono"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300">
+                    Max call length (minutes, 1–60)
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={60}
+                    value={settingsForm.mikoVoiceMaxCallMinutes}
+                    onChange={(e) =>
+                      setSettingsForm((s) => ({
+                        ...s,
+                        mikoVoiceMaxCallMinutes: Number(e.target.value),
+                      }))
+                    }
+                    className="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-[#202C33] border border-slate-200 dark:border-slate-700 text-sm font-mono"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300">
+                    Silence hang-up (seconds, 10–120)
+                  </label>
+                  <input
+                    type="number"
+                    min={10}
+                    max={120}
+                    value={settingsForm.mikoVoiceSilenceSeconds}
+                    onChange={(e) =>
+                      setSettingsForm((s) => ({
+                        ...s,
+                        mikoVoiceSilenceSeconds: Number(e.target.value),
+                      }))
+                    }
+                    className="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-[#202C33] border border-slate-200 dark:border-slate-700 text-sm font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
+                <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-[#202C33] border border-slate-200/80 dark:border-slate-700/70 space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-slate-700 dark:text-slate-200">
+                      Voice cuteness (pitch) · English
+                    </span>
+                    <span className="font-mono font-bold text-[#00A884]">
+                      {Number(settingsForm.mikoVoicePitchEn ?? 1.12).toFixed(2)}x
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={1.0}
+                    max={1.25}
+                    step={0.01}
+                    value={settingsForm.mikoVoicePitchEn}
+                    onChange={(e) =>
+                      setSettingsForm((s) => ({
+                        ...s,
+                        mikoVoicePitchEn: Number(e.target.value),
+                      }))
+                    }
+                    className="w-full accent-[#00A884]"
+                  />
+                </div>
+
+                <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-[#202C33] border border-slate-200/80 dark:border-slate-700/70 space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-slate-700 dark:text-slate-200">
+                      Voice cuteness (pitch) · Other languages
+                    </span>
+                    <span className="font-mono font-bold text-[#00A884]">
+                      {Number(settingsForm.mikoVoicePitchOther ?? 1.06).toFixed(2)}x
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={1.0}
+                    max={1.25}
+                    step={0.01}
+                    value={settingsForm.mikoVoicePitchOther}
+                    onChange={(e) =>
+                      setSettingsForm((s) => ({
+                        ...s,
+                        mikoVoicePitchOther: Number(e.target.value),
+                      }))
+                    }
+                    className="w-full accent-[#00A884]"
+                  />
+                </div>
+              </div>
             </div>
 
             <div className="p-6 rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-slate-800 space-y-5">

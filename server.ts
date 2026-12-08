@@ -9,6 +9,7 @@ import { ensureCompanionProfile } from './server/companion.ts';
 import { stopMeteredTurnUsagePoller } from './server/metered.ts';
 import { resumeInterruptedTranslateJobsOnBoot } from './server/translate.ts';
 import { attachWebSocketServer } from './server/ws.ts';
+import { attachMikoVoiceServer } from './server/mikoVoice.ts';
 
 async function startServer() {
   await ensureCloudSqlHydrated().catch((err) => {
@@ -51,6 +52,7 @@ async function startServer() {
 
   const httpServer = http.createServer(app);
   attachWebSocketServer(httpServer);
+  attachMikoVoiceServer(httpServer);
 
   const serveBuiltDist = () => {
     app.use(

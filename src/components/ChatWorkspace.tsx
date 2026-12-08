@@ -70,6 +70,7 @@ import type {
   EncryptedMessage,
   ExclusiveEmojiItem,
   MessageReaction,
+  MikoCallStatus,
   UserStorageStatus,
   VerificationBadge,
 } from '../types/index.ts';
@@ -146,6 +147,7 @@ import {
 import { EmojiPicker } from './EmojiPicker.tsx';
 import { MediaLinksDocsModal } from './MediaLinksDocsModal.tsx';
 import { MessageBubble } from './MessageBubble.tsx';
+import { MikoVoiceCallModal } from './MikoVoiceCallModal.tsx';
 import { P2PBuddyChitanda } from './P2PBuddyChitanda.tsx';
 import { RichEmojiText } from './RichEmojiText.tsx';
 import { PWAInstallButton } from './PWAInstallButton.tsx';
@@ -278,6 +280,9 @@ export function ChatWorkspace({
   const [contactMenuOpen, setContactMenuOpen] = useState(false);
   const [mediaModalOpen, setMediaModalOpen] = useState(false);
   const [saleCalculatorOpen, setSaleCalculatorOpen] = useState(false);
+  const [mikoCallConfirmOpen, setMikoCallConfirmOpen] = useState(false);
+  const [mikoCallStatus, setMikoCallStatus] = useState<MikoCallStatus | null>(null);
+  const [loadingMikoCallStatus, setLoadingMikoCallStatus] = useState(false);
   const [moreSheetConv, setMoreSheetConv] = useState<ConversationSummary | null>(null);
   const [unlockedConvIds, setUnlockedConvIds] = useState<Set<string>>(() => new Set());
   const [hasChatLockPin, setHasChatLockPin] = useState<boolean | null>(null);
@@ -4183,7 +4188,7 @@ export function ChatWorkspace({
                             </div>
                           </button>
 
-                          {peer && (
+                          {peer && peer.id !== 'companion-miko-001' && (
                             <button
                               type="button"
                               disabled={
@@ -4758,30 +4763,76 @@ export function ChatWorkspace({
               </div>
 
               <div className="flex items-center gap-1.5 shrink-0 relative">
-                {!activeConversation.isSelfChat && (
-                  <button
-                    type="button"
-                    disabled={
-                      activeConversation.isBlocked ||
-                      platformStatus?.voiceCallsEnabled === false ||
-                      Boolean(activeCall)
-                    }
-                    onClick={() =>
-                      void startVoiceCall(activeConversation.id, activeConversation.peer)
-                    }
-                    title={
-                      platformStatus?.voiceCallsEnabled === false
-                        ? 'Voice calls disabled by admin'
-                        : activeConversation.isBlocked
-                          ? 'Unblock user to place a voice call'
-                          : 'Start 1-to-1 voice call'
-                    }
-                    aria-label="Start voice call"
-                    className="w-9 h-9 rounded-full ios-glass-btn text-[#1DA855] dark:text-[#25D366] disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center active:scale-95 transition-transform"
-                  >
-                    <Phone className="w-4 h-4" />
-                  </button>
-                )}
+                {!activeConversation.isSelfChat &&
+                  (activeConversation.peer.id === 'companion-miko-001' ||
+                  activeConversation.peer.username === 'miko' ? (
+                    platformStatus?.mikoVoiceEnabled !== false && (
+                      <button
+                        type="button"
+                        disabled={loadingMikoCallStatus || Boolean(activeCall)}
+                        onClick={async () => {
+                          if (loadingMikoCallStatus) return;
+                          setLoadingMikoCallStatus(true);
+                          try {
+                            const status = await apiRequest<MikoCallStatus>('/miko-call/status');
+                            if (!status.enabled) {
+                              showToast('Miko calls are turned off.', 'info');
+                              return;
+                            }
+                            if (!status.configured) {
+                              showToast("Couldn't connect to Miko. Please try again.", 'error');
+                              return;
+                            }
+                            if (status.dailyMinutes > 0 && status.remainingSeconds <= 0) {
+                              showToast(
+                                'Daily Miko call limit reached. Try again tomorrow.',
+                                'info'
+                              );
+                              return;
+                            }
+                            setMikoCallStatus(status);
+                            setMikoCallConfirmOpen(true);
+                          } catch {
+                            showToast("Couldn't connect to Miko. Please try again.", 'error');
+                          } finally {
+                            setLoadingMikoCallStatus(false);
+                          }
+                        }}
+                        title="Call Miko"
+                        aria-label="Call Miko"
+                        className="w-9 h-9 rounded-full ios-glass-btn text-[#1DA855] dark:text-[#25D366] disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center active:scale-95 transition-transform"
+                      >
+                        {loadingMikoCallStatus ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <Phone className="w-4 h-4" />
+                        )}
+                      </button>
+                    )
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={
+                        activeConversation.isBlocked ||
+                        platformStatus?.voiceCallsEnabled === false ||
+                        Boolean(activeCall)
+                      }
+                      onClick={() =>
+                        void startVoiceCall(activeConversation.id, activeConversation.peer)
+                      }
+                      title={
+                        platformStatus?.voiceCallsEnabled === false
+                          ? 'Voice calls disabled by admin'
+                          : activeConversation.isBlocked
+                            ? 'Unblock user to place a voice call'
+                            : 'Start 1-to-1 voice call'
+                      }
+                      aria-label="Start voice call"
+                      className="w-9 h-9 rounded-full ios-glass-btn text-[#1DA855] dark:text-[#25D366] disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center active:scale-95 transition-transform"
+                    >
+                      <Phone className="w-4 h-4" />
+                    </button>
+                  ))}
                 <button
                   type="button"
                   onClick={handleCopyEntireChat}
@@ -6140,6 +6191,13 @@ export function ChatWorkspace({
       {saleCalculatorOpen && (
         <SaleCalculator onClose={() => setSaleCalculatorOpen(false)} />
       )}
+
+      <MikoVoiceCallModal
+        confirmOpen={mikoCallConfirmOpen}
+        callStatus={mikoCallStatus}
+        onCloseConfirm={() => setMikoCallConfirmOpen(false)}
+        onToast={showToast}
+      />
 
       {!activeCall && (
         <P2PBuddyChitanda

@@ -2,6 +2,7 @@ import {
   bigint,
   integer,
   pgTable,
+  primaryKey,
   text,
   uniqueIndex,
 } from 'drizzle-orm/pg-core';
@@ -496,4 +497,16 @@ export const translateJobFiles = pgTable('translate_job_files', {
   coverMime: text('cover_mime'),
   updatedAt: text('updated_at').notNull(),
 });
+
+// 26. Miko Voice Call Daily Usage (Asia/Karachi YYYY-MM-DD)
+export const mikoVoiceUsage = pgTable(
+  'miko_voice_usage',
+  {
+    userId: text('user_id').notNull(),
+    day: text('day').notNull(),
+    seconds: integer('seconds').notNull().default(0),
+  },
+  (table) => [primaryKey({ columns: [table.userId, table.day] })]
+);
+
 

@@ -241,6 +241,7 @@ export interface PlatformPublicStatus {
   maintenanceMode: boolean;
   pwaInstallEnabled: boolean;
   p2pBuddyEnabled?: boolean;
+  mikoVoiceEnabled?: boolean;
   voiceCallsEnabled: boolean;
   turnRelayEnabled?: boolean;
   realtimeMode?: 'metered' | 'websocket';
@@ -287,6 +288,12 @@ export interface AdminPlatformSettings {
   maintenanceMode: boolean;
   pwaInstallEnabled: boolean;
   p2pBuddyEnabled: boolean;
+  mikoVoiceEnabled: boolean;
+  mikoVoiceDailyMinutes: number;
+  mikoVoiceMaxCallMinutes: number;
+  mikoVoiceSilenceSeconds: number;
+  mikoVoicePitchEn: number;
+  mikoVoicePitchOther: number;
   voiceCallsEnabled: boolean;
   turnRelayEnabled: boolean;
   turnWarn80Enabled: boolean;
@@ -315,6 +322,23 @@ export interface AdminPlatformSettings {
   maxAvatarSizeMb: number;
   platformStorageCapMb: number;
   maintenanceBanner: string;
+}
+
+export interface MikoCallStatus {
+  enabled: boolean;
+  configured: boolean;
+  dailyMinutes: number;
+  usedSeconds: number;
+  remainingSeconds: number;
+  maxCallMinutes: number;
+  pitchEn: number;
+  pitchOther: number;
+}
+
+export interface MikoVoiceAdminStats {
+  configured: boolean;
+  activeCallsCount: number;
+  minutesUsedTodayAllUsers: number;
 }
 
 export interface UserStorageStatus {

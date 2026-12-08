@@ -162,6 +162,7 @@ import {
   streamAppReleaseDownload,
 } from './appReleases.ts';
 import { setLengthIfSmall, streamFileWithoutLargeLength } from './httpLimits.ts';
+import { getMikoVoiceAdminStats, getMikoVoiceUserStatus } from './mikoVoice.ts';
 
 
 const uploadAvatarMemory = multer({
@@ -220,6 +221,7 @@ function buildPublicPlatformPayload() {
     maintenanceMode: cfg.maintenanceMode,
     pwaInstallEnabled: cfg.pwaInstallEnabled,
     p2pBuddyEnabled: cfg.p2pBuddyEnabled,
+    mikoVoiceEnabled: cfg.mikoVoiceEnabled,
     voiceCallsEnabled: cfg.voiceCallsEnabled,
     turnRelayEnabled: cfg.turnRelayEnabled && !cfg.turnAutoDisabledByQuota,
     realtimeMode: realtimeTransport.activeTransport,
@@ -6199,6 +6201,7 @@ export function createApiRouter(): express.Router {
       activitySeries: activitySeries.reverse(),
       registrationSeries: registrationSeries.reverse(),
       platformSettings: cfg,
+      mikoVoiceStats: getMikoVoiceAdminStats(),
     });
   });
 
@@ -6679,6 +6682,7 @@ export function createApiRouter(): express.Router {
       ['maintenanceMode', 'maintenance_mode'],
       ['pwaInstallEnabled', 'pwa_install_enabled'],
       ['p2pBuddyEnabled', 'p2p_buddy_enabled'],
+      ['mikoVoiceEnabled', 'miko_voice_enabled'],
       ['voiceCallsEnabled', 'voice_calls_enabled'],
       ['turnRelayEnabled', 'turn_relay_enabled'],
       ['turnWarn80Enabled', 'turn_warn_80_enabled'],
@@ -6799,6 +6803,51 @@ export function createApiRouter(): express.Router {
 
     if (typeof body.maintenanceBanner === 'string') {
       upsert.run('maintenance_banner', body.maintenanceBanner.trim().slice(0, 300), now);
+    }
+
+    if (
+      typeof body.mikoVoiceDailyMinutes === 'number' &&
+      Number.isFinite(body.mikoVoiceDailyMinutes) &&
+      body.mikoVoiceDailyMinutes >= 0 &&
+      body.mikoVoiceDailyMinutes <= 600
+    ) {
+      upsert.run('miko_voice_daily_minutes', String(Math.floor(body.mikoVoiceDailyMinutes)), now);
+    }
+
+    if (
+      typeof body.mikoVoiceMaxCallMinutes === 'number' &&
+      Number.isFinite(body.mikoVoiceMaxCallMinutes) &&
+      body.mikoVoiceMaxCallMinutes >= 1 &&
+      body.mikoVoiceMaxCallMinutes <= 60
+    ) {
+      upsert.run('miko_voice_max_call_minutes', String(Math.floor(body.mikoVoiceMaxCallMinutes)), now);
+    }
+
+    if (
+      typeof body.mikoVoiceSilenceSeconds === 'number' &&
+      Number.isFinite(body.mikoVoiceSilenceSeconds) &&
+      body.mikoVoiceSilenceSeconds >= 10 &&
+      body.mikoVoiceSilenceSeconds <= 120
+    ) {
+      upsert.run('miko_voice_silence_seconds', String(Math.floor(body.mikoVoiceSilenceSeconds)), now);
+    }
+
+    if (
+      typeof body.mikoVoicePitchEn === 'number' &&
+      Number.isFinite(body.mikoVoicePitchEn) &&
+      body.mikoVoicePitchEn >= 1 &&
+      body.mikoVoicePitchEn <= 1.25
+    ) {
+      upsert.run('miko_voice_pitch_en', String(Math.round(body.mikoVoicePitchEn * 100) / 100), now);
+    }
+
+    if (
+      typeof body.mikoVoicePitchOther === 'number' &&
+      Number.isFinite(body.mikoVoicePitchOther) &&
+      body.mikoVoicePitchOther >= 1 &&
+      body.mikoVoicePitchOther <= 1.25
+    ) {
+      upsert.run('miko_voice_pitch_other', String(Math.round(body.mikoVoicePitchOther * 100) / 100), now);
     }
 
     clearMeteredUsageCache();
@@ -7394,6 +7443,10 @@ export function createApiRouter(): express.Router {
       }
     }
   );
+
+  router.get('/miko-call/status', requireAuth, (req: AuthedRequest, res) => {
+    res.json(getMikoVoiceUserStatus(req.userId!));
+  });
 
   // Silent periodic Backblaze B2 chat media retention sweep (7d Basic / 30d Premium)
   setTimeout(() => {
