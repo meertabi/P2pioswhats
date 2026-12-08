@@ -297,7 +297,8 @@ export async function startMikoVoiceCallSession(params: {
 
     // Connect WebSocket via relative host only
     const wsProtocol = window.location.protocol === 'https:' ? 'wss://' : 'ws://';
-    const wsUrl = `${wsProtocol}${window.location.host}/ws/miko-call?token=${encodeURIComponent(token)}`;
+    const uiLang = encodeURIComponent((navigator.language || 'en').slice(0, 8));
+    const wsUrl = `${wsProtocol}${window.location.host}/ws/miko-call?token=${encodeURIComponent(token)}&lang=${uiLang}`;
     ws = new WebSocket(wsUrl);
     ws.binaryType = 'arraybuffer';
 

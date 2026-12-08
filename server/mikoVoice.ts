@@ -7,7 +7,7 @@ import { getPlatformConfig } from './config.ts';
 import { db } from './db.ts';
 import { recallUserMemory, rememberFromTurn } from './gbrain.ts';
 
-const DEFAULT_MIKO_AGENT_ID = '3544a671-dddd-490e-99f7-1661235de107';
+const DEFAULT_MIKO_AGENT_ID = '1162c2ae-f013-410b-98aa-003199d83159';
 const DEEPGRAM_AGENT_URL = 'wss://agent.deepgram.com/v1/agent/converse';
 const MAX_CONCURRENT_CALLS = 40;
 const KEEPALIVE_INTERVAL_MS = 8000;
@@ -56,6 +56,14 @@ const MIKO_VOICES: Record<string, ['v1' | 'v2', string]> = {
 // Urdu, Hindi and Punjabi are intentionally NOT in the map (no Urdu/Hindi voice on calls).
 const MIKO_NO_VOICE_ENGLISH = new Set(['ur', 'hi', 'pa', 'sd', 'ps', 'skr']);
 
+// Languages Deepgram Flux speech-to-text understands (ur/pa sound like hi to Flux, which is fine:
+// Miko answers those in easy English anyway).
+const MIKO_FLUX_STT_LANGS = new Set(['en', 'es', 'fr', 'de', 'hi', 'ur', 'pa', 'ru', 'pt', 'ja', 'it', 'nl']);
+const MIKO_NOVA_LISTEN = JSON.stringify({
+  type: 'UpdateListen',
+  listen: { provider: { type: 'deepgram', version: 'v1', model: 'nova-3', language: 'multi', keyterms: ['Miko'] } },
+});
+
 const IGNORED_DEEPGRAM_TYPES = new Set([
   'History',
   'LatencyReport',
@@ -64,6 +72,9 @@ const IGNORED_DEEPGRAM_TYPES = new Set([
   'PromptUpdated',
   'SpeakUpdated',
   'FunctionCallResponse',
+  'EndOfTurn',
+  'ListenUpdated',
+  'FunctionCallCancelled',
 ]);
 
 type ActiveCallEntry = {
@@ -215,6 +226,10 @@ export function attachMikoVoiceServer(server: HttpServer): void {
   wss.on('connection', (clientWs, req) => {
     const url = new URL(req.url || '/ws/miko-call', 'http://localhost');
     const token = url.searchParams.get('token');
+    const uiLang =
+      String(url.searchParams.get('lang') || '')
+        .toLowerCase()
+        .match(/^[a-z]{2,3}/)?.[0] || '';
     if (!token) {
       clientWs.close(4001, 'Authentication required');
       return;
@@ -281,6 +296,7 @@ export function attachMikoVoiceServer(server: HttpServer): void {
     let settingsSent = false;
     let readyAt = 0;
     let currentLang = 'en';
+    let listenMode: 'flux' | 'nova' = 'flux';
     let firstUnsupportedNoticeSent = false;
     let agentSpeaking = false;
     let lastUserActivityAt = Date.now();
@@ -367,6 +383,14 @@ export function attachMikoVoiceServer(server: HttpServer): void {
     });
     sessionEntry.dgWs = dgWs;
 
+    const useNovaListen = () => {
+      if (listenMode === 'nova') return;
+      listenMode = 'nova';
+      if (dgWs.readyState === WebSocket.OPEN) {
+        dgWs.send(MIKO_NOVA_LISTEN);
+      }
+    };
+
     dgWs.on('open', () => {
       if (ended) {
         try {
@@ -442,6 +466,10 @@ export function attachMikoVoiceServer(server: HttpServer): void {
           })
         );
 
+        if (uiLang && !MIKO_FLUX_STT_LANGS.has(uiLang)) {
+          useNovaListen();
+        }
+
         const latestCfg = getPlatformConfig();
         const usedNow = getUserUsedSecondsToday(userId);
         const dailyCap = latestCfg.mikoVoiceDailyMinutes === 0 ? Infinity : latestCfg.mikoVoiceDailyMinutes * 60;
@@ -502,6 +530,9 @@ export function attachMikoVoiceServer(server: HttpServer): void {
 
           if (fnName === 'set_language') {
             const lang = normalizeLanguageArg(fn.arguments);
+            if (!MIKO_FLUX_STT_LANGS.has(lang)) {
+              useNovaListen();
+            }
             let contentObj: Record<string, unknown>;
 
             if (MIKO_NO_VOICE_ENGLISH.has(lang)) {
