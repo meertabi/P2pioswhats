@@ -233,6 +233,7 @@ export function ChatWorkspace({
   const [loadingConvs, setLoadingConvs] = useState<boolean>(
     () => readCachedConversationsList(user?.id).length === 0
   );
+  const [hasSyncedConvs, setHasSyncedConvs] = useState<boolean>(false);
   const [isOffline, setIsOffline] = useState<boolean>(
     () => typeof navigator !== 'undefined' && !navigator.onLine
   );
@@ -979,6 +980,7 @@ export function ChatWorkspace({
       }
     } finally {
       setLoadingConvs(false);
+      setHasSyncedConvs(true);
     }
   }, [hydrateConversationPreviews, showToast, syncRealtimeConversations, user?.id]);
 
@@ -1240,6 +1242,19 @@ export function ChatWorkspace({
     loadConversations();
     refreshUserStorage();
   }, [loadConversations, refreshUserStorage]);
+
+  const ensuredConvFetchRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!activeConversationId) {
+      ensuredConvFetchRef.current = null;
+      return;
+    }
+    if (!hasSyncedConvs) return;
+    if (conversationsRef.current.some((c) => c.id === activeConversationId)) return;
+    if (ensuredConvFetchRef.current === activeConversationId) return;
+    ensuredConvFetchRef.current = activeConversationId;
+    void loadConversations();
+  }, [activeConversationId, hasSyncedConvs, loadConversations]);
 
   // Whenever identity keys become ready, hydrate any cached messages or missing attachment metadata
   useEffect(() => {
@@ -4628,7 +4643,15 @@ export function ChatWorkspace({
         {isDesktopViewport && sidebarTab === 'translate' ? (
           <AITranslateStudio />
         ) : !activeConversation ? (
-          <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
+          activeConversationId && (loadingConvs || !hasSyncedConvs) ? (
+            <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
+              <div className="inline-flex items-center gap-2.5 px-4 py-2.5 rounded-2xl bg-white/90 dark:bg-[#111B21]/90 border border-slate-200 dark:border-slate-800 shadow-sm text-sm text-slate-600 dark:text-slate-300">
+                <Loader2 className="w-4 h-4 animate-spin text-[#00A884]" />
+                Opening conversation...
+              </div>
+            </div>
+          ) : (
+            <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
             <div className="max-w-md space-y-5 bg-white/90 dark:bg-[#111B21]/90 backdrop-blur-md p-8 rounded-3xl border border-slate-200 dark:border-slate-800 shadow-sm">
               <div className="flex justify-center">
                 <BrandLogo size="lg" showWordmark={false} />
@@ -4673,6 +4696,7 @@ export function ChatWorkspace({
               </p>
             </div>
           </div>
+          )
         ) : (
           <>
             {/* iOS 26 Liquid Glass Chat Header */}

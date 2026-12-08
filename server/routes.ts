@@ -2639,6 +2639,19 @@ export function createApiRouter(): express.Router {
     }
   });
 
+  function unhideDeletedConversationForUser(userId: string, conversationId: string): void {
+    const restored = db
+      .prepare(
+        `UPDATE user_conversation_prefs
+         SET deleted_before_at = NULL, updated_at = ?
+         WHERE user_id = ? AND conversation_id = ? AND deleted_before_at IS NOT NULL`
+      )
+      .run(new Date().toISOString(), userId, conversationId);
+    if (restored.changes > 0) {
+      persistConversationPrefsToCloud(userId, conversationId);
+    }
+  }
+
   function getOrCreateSelfConversation(userId: string): { conversationId: string; created: boolean } {
     const pair = `${userId}:${userId}`;
     const existing = db
@@ -2681,6 +2694,8 @@ export function createApiRouter(): express.Router {
       const result = getOrCreateSelfConversation(req.userId!);
       if (result.created) {
         await persistConversationToCloud(result.conversationId).catch(() => {});
+      } else {
+        unhideDeletedConversationForUser(req.userId!, result.conversationId);
       }
       res.status(result.created ? 201 : 200).json(result);
     } catch (err) {
@@ -2732,6 +2747,8 @@ export function createApiRouter(): express.Router {
         const result = getOrCreateSelfConversation(req.userId!);
         if (result.created) {
           await persistConversationToCloud(result.conversationId).catch(() => {});
+        } else {
+          unhideDeletedConversationForUser(req.userId!, result.conversationId);
         }
         res.status(result.created ? 201 : 200).json(result);
         return;
@@ -2764,6 +2781,7 @@ export function createApiRouter(): express.Router {
         .get(pair) as { id: string } | undefined;
 
       if (existing) {
+        unhideDeletedConversationForUser(req.userId!, existing.id);
         res.json({ conversationId: existing.id, created: false });
         return;
       }
