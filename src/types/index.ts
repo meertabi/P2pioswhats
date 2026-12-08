@@ -195,6 +195,29 @@ export interface UserDevice {
   isCurrent: boolean;
 }
 
+export type AppReleasePlatform = 'android' | 'desktop';
+
+export interface AppReleaseSummary {
+  platform: AppReleasePlatform;
+  version: string;
+  fileName: string;
+  notes: string;
+  sizeBytes: number;
+  sha256: string;
+  downloadUrl: string;
+  updatedAt: string;
+}
+
+export interface AdminAppReleaseRecord extends AppReleaseSummary {
+  contentType: string;
+  storageProvider: 'b2' | 'local';
+  b2FileId: string | null;
+  b2FileName: string | null;
+  localFileName: string | null;
+  updatedBy: string | null;
+  fileAvailable: boolean;
+}
+
 export interface PlatformPublicStatus {
   registrationEnabled: boolean;
   messagingEnabled: boolean;
@@ -235,6 +258,10 @@ export interface PlatformPublicStatus {
   maxSupportableFileBytes: number;
   supabaseConfigured: boolean;
   maintenanceBanner: string;
+  appReleases?: {
+    android: AppReleaseSummary | null;
+    desktop: AppReleaseSummary | null;
+  };
 }
 
 export interface AdminPlatformSettings {

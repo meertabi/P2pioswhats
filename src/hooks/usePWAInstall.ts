@@ -15,11 +15,15 @@ export function usePWAInstall() {
     );
   });
 
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
   const isIOS =
-    typeof navigator !== 'undefined' &&
-    (/iPad|iPhone|iPod/.test(navigator.userAgent) ||
+    typeof window !== 'undefined' &&
+    (/iPad|iPhone|iPod/.test(ua) ||
       (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)) &&
     !(window as unknown as { MSStream?: unknown }).MSStream;
+  const isAndroid = !isIOS && /Android/i.test(ua);
+  const isWindows = !isIOS && !isAndroid && /Windows NT|Win32|Win64|WOW64/i.test(ua);
+  const isDesktop = !isIOS && !isAndroid;
 
   useEffect(() => {
     const mediaQuery = window.matchMedia('(display-mode: standalone)');
@@ -62,6 +66,9 @@ export function usePWAInstall() {
     canNativeInstall: Boolean(deferredPrompt),
     isInstalled,
     isIOS,
+    isAndroid,
+    isWindows,
+    isDesktop,
     promptInstall,
   };
 }

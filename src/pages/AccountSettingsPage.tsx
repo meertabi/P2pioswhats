@@ -55,6 +55,7 @@ import {
 import { formatFileSize } from '../lib/validation.ts';
 import { ConfirmDialog } from '../components/ConfirmDialog.tsx';
 import { PWAInstallButton } from '../components/PWAInstallButton.tsx';
+import { isNativeAndroid } from '../lib/nativeAndroid.ts';
 
 interface AccountSettingsPageProps {
   onNavigate: (
@@ -501,8 +502,8 @@ export function AccountSettingsPage({
               </div>
             </div>
 
-            {/* Installable PWA App */}
-            {platformStatus?.pwaInstallEnabled !== false && (
+            {/* Installable PWA / Native App */}
+            {platformStatus?.pwaInstallEnabled !== false && !isNativeAndroid() && (
               <div className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div className="space-y-0.5">
                   <p className="text-[15px] font-medium text-slate-900 dark:text-white flex items-center gap-2">
@@ -510,7 +511,7 @@ export function AccountSettingsPage({
                     Install p2p chats App
                   </p>
                   <p className="text-xs text-slate-500 dark:text-zinc-400 leading-relaxed">
-                    Add p2p chats to your Home Screen or dock for standalone launch. Private keys and messages remain excluded from service worker caches.
+                    Download the native app installer on Android/Windows or add to Home Screen (iOS PWA). Private keys remain exclusively on your device.
                   </p>
                 </div>
                 <div className="shrink-0">

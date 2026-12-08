@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   Crown,
   Database,
+  Download,
   Eye,
   EyeOff,
   Flag,
@@ -41,6 +42,7 @@ import type {
 import { adminApiRequest, getAdminToken, setAdminToken } from '../lib/api.ts';
 import { useToast } from '../context/ToastContext.tsx';
 import { formatFileSize } from '../lib/validation.ts';
+import { AdminAppReleasesTab } from '../components/AdminAppReleasesTab.tsx';
 import { AdminExclusivesTab } from '../components/AdminExclusivesTab.tsx';
 import { AdminTranslateCodesTab } from '../components/AdminTranslateCodesTab.tsx';
 import { Avatar } from '../components/Avatar.tsx';
@@ -350,7 +352,7 @@ const SETTINGS_TOGGLE_GROUPS: { title: string; subtitle: string; items: ToggleGr
   },
 ];
 
-type AdminTab = 'overview' | 'users' | 'storage' | 'calling' | 'realtime' | 'exclusives' | 'translate' | 'reports' | 'settings';
+type AdminTab = 'overview' | 'users' | 'storage' | 'calling' | 'realtime' | 'exclusives' | 'translate' | 'releases' | 'reports' | 'settings';
 
 export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
   const { showToast } = useToast();
@@ -1049,6 +1051,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                 { id: 'realtime', label: 'Realtime Messaging', icon: Wifi },
                 { id: 'exclusives', label: 'P2P Exclusives', icon: Sparkles },
                 { id: 'translate', label: 'AI Translate Codes', icon: BookOpen },
+                { id: 'releases', label: 'App Releases', icon: Download },
                 { id: 'reports', label: 'Reports', icon: Flag },
                 { id: 'settings', label: 'Platform Settings', icon: Settings },
               ] as const
@@ -1075,6 +1078,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
 
         {tab === 'exclusives' && <AdminExclusivesTab />}
         {tab === 'translate' && <AdminTranslateCodesTab />}
+        {tab === 'releases' && <AdminAppReleasesTab />}
 
         {loadingData && !overview ? (
           <div className="p-8 rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-slate-800 text-sm text-slate-500">

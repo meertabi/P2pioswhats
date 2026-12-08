@@ -147,6 +147,16 @@ import {
   handleCompanionChatReply,
 } from './companion.ts';
 import { getGbrainHealth } from './gbrain.ts';
+import {
+  RELEASES_TMP_DIR,
+  deleteAppRelease,
+  getAdminAppReleases,
+  getPublicAppReleases,
+  normalizeReleasePlatform,
+  safeUnlinkTempFile,
+  saveAppRelease,
+  streamAppReleaseDownload,
+} from './appReleases.ts';
 
 
 const uploadAvatarMemory = multer({
@@ -162,6 +172,15 @@ const uploadExclusiveMemory = multer({
 const uploadMemory = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 105 * 1024 * 1024 },
+});
+
+const uploadAppReleaseDisk = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, RELEASES_TMP_DIR),
+    filename: (_req, _file, cb) =>
+      cb(null, `release-${Date.now()}-${crypto.randomUUID().slice(0, 8)}.tmp`),
+  }),
+  limits: { fileSize: 300 * 1024 * 1024 },
 });
 
 function buildPublicPlatformPayload() {
@@ -208,6 +227,7 @@ function buildPublicPlatformPayload() {
     maxSupportableFileBytes: infra.maxSupportableFileBytes,
     supabaseConfigured: isSupabaseConfigured(),
     maintenanceBanner: cfg.maintenanceBanner,
+    appReleases: getPublicAppReleases(),
   };
 }
 
@@ -539,6 +559,21 @@ export function createApiRouter(): express.Router {
 
   router.get('/platform/public', (_req, res) => {
     res.json(buildPublicPlatformPayload());
+  });
+
+  // Public Android (.apk) & Desktop Windows (.exe) app installer downloads
+  router.get('/releases/:platform/download', async (req, res) => {
+    const platform = normalizeReleasePlatform(req.params.platform || '');
+    if (!platform) {
+      res.status(404).json({ error: 'Unknown app release platform.' });
+      return;
+    }
+    const cfg = getPlatformConfig();
+    if (!cfg.pwaInstallEnabled) {
+      res.status(403).json({ error: 'App downloads are currently disabled by the administrator.' });
+      return;
+    }
+    await streamAppReleaseDownload(platform, req, res);
   });
 
   // Public p2p Exclusives inline emoji catalog & immutable cached assets
@@ -7050,6 +7085,101 @@ export function createApiRouter(): express.Router {
     }
     broadcastExclusivesUpdate();
     res.json({ ok: true, emojis: listAllExclusiveEmojisAdmin() });
+  });
+
+  // ============================================================================
+  // ADMIN APP RELEASES (Android .apk & Desktop .exe)
+  // ============================================================================
+  router.get('/khuljasimsim/releases', requireAdmin, (_req: AuthedRequest, res) => {
+    res.json({
+      releases: getAdminAppReleases(),
+      b2Configured: isB2Configured(),
+    });
+  });
+
+  router.post('/khuljasimsim/releases/:platform', requireAdmin, (req: AuthedRequest, res) => {
+    const platform = normalizeReleasePlatform(req.params.platform || '');
+    if (!platform) {
+      res.status(400).json({ error: 'Invalid release platform. Expected android or desktop.' });
+      return;
+    }
+
+    uploadAppReleaseDisk.single('file')(req, res, async (uploadErr: unknown) => {
+      if (uploadErr) {
+        safeUnlinkTempFile(req.file?.path);
+        const msg =
+          uploadErr instanceof multer.MulterError && uploadErr.code === 'LIMIT_FILE_SIZE'
+            ? 'Installer file exceeds the 300 MB limit.'
+            : uploadErr instanceof Error
+              ? uploadErr.message
+              : 'Failed to receive uploaded installer.';
+        res.status(uploadErr instanceof multer.MulterError && uploadErr.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({
+          error: msg,
+        });
+        return;
+      }
+
+      const uploadedFile = req.file;
+      if (!uploadedFile?.path) {
+        res.status(400).json({
+          error:
+            platform === 'android'
+              ? 'Please select an Android .apk file to upload.'
+              : 'Please select a Desktop .exe installer file to upload.',
+        });
+        return;
+      }
+
+      try {
+        const body = (req.body || {}) as Record<string, unknown>;
+        const version = typeof body.version === 'string' ? body.version : '';
+        const notes = typeof body.notes === 'string' ? body.notes : '';
+        const release = await saveAppRelease({
+          platform,
+          tempFilePath: uploadedFile.path,
+          originalName: uploadedFile.originalname || '',
+          version,
+          notes,
+          updatedBy: req.adminEmail || null,
+        });
+        broadcastPlatformUpdate();
+        res.json({
+          ok: true,
+          release,
+          releases: getAdminAppReleases(),
+        });
+      } catch (err) {
+        safeUnlinkTempFile(uploadedFile.path);
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Unable to save app installer release.',
+        });
+      }
+    });
+  });
+
+  router.delete('/khuljasimsim/releases/:platform', requireAdmin, async (req: AuthedRequest, res) => {
+    const platform = normalizeReleasePlatform(req.params.platform || '');
+    if (!platform) {
+      res.status(400).json({ error: 'Invalid release platform.' });
+      return;
+    }
+
+    try {
+      const deleted = await deleteAppRelease(platform);
+      if (!deleted) {
+        res.status(404).json({ error: 'No release found for that platform.' });
+        return;
+      }
+      broadcastPlatformUpdate();
+      res.json({
+        ok: true,
+        releases: getAdminAppReleases(),
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to remove app installer release.',
+      });
+    }
   });
 
   router.post(

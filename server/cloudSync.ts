@@ -1656,6 +1656,11 @@ export async function persistPlatformSettingsToCloud(): Promise<void> {
   }
 }
 
+export async function deletePlatformSettingFromCloud(key: string): Promise<void> {
+  if (!pgDb || !key) return;
+  await pgDb.delete(platformSettings).where(eq(platformSettings.key, key));
+}
+
 export async function persistSessionSecretToCloud(secret: string): Promise<void> {
   if (!pgDb) return;
   const now = new Date().toISOString();
