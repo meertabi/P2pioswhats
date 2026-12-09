@@ -11,16 +11,23 @@ import { resumeInterruptedTranslateJobsOnBoot } from './server/translate.ts';
 import { attachWebSocketServer } from './server/ws.ts';
 import { attachMikoVoiceServer } from './server/mikoVoice.ts';
 
+import { applyAdminSecretOverrides } from './server/adminSecrets.ts';
+
 async function startServer() {
+  // Apply any persisted admin secret overrides from local SQLite
+  applyAdminSecretOverrides();
+
   void ensureCloudSqlHydrated()
     .catch((err) => {
       console.warn('[startup] Cloud SQL hydration warning:', err instanceof Error ? err.message : err);
     })
-    .then(() =>
-      ensureCompanionProfile().catch((err) => {
+    .then(() => {
+      // Re-apply admin secret overrides so hydrated Cloud SQL values win
+      applyAdminSecretOverrides();
+      return ensureCompanionProfile().catch((err) => {
         console.warn('[startup] Companion profile warning:', err instanceof Error ? err.message : err);
-      })
-    )
+      });
+    })
     .then(() =>
       resumeInterruptedTranslateJobsOnBoot().catch((err) => {
         console.warn('[startup] Translate resume warning:', err instanceof Error ? err.message : err);

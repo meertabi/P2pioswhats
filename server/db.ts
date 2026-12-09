@@ -494,7 +494,7 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS translate_access_codes (
     id TEXT PRIMARY KEY,
     code TEXT NOT NULL UNIQUE,
-    tier TEXT NOT NULL CHECK (tier IN ('pro', 'lite_pro', 'lite_max', 'spitze', 'bunny', 'poop')),
+    tier TEXT NOT NULL CHECK (tier IN ('pro', 'lite_pro', 'lite_max', 'spitze', 'bunny', 'poop') OR tier GLOB 'custom_[a-z0-9_]*'),
     duration_minutes INTEGER NOT NULL DEFAULT 10,
     label TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'live' CHECK (status IN ('draft', 'live', 'revoked')),
@@ -520,7 +520,7 @@ db.exec(`
     source_language TEXT NOT NULL DEFAULT 'auto',
     target_language TEXT NOT NULL DEFAULT 'German',
     mode TEXT CHECK (mode IN ('bilingual', 'only')),
-    engine_tier TEXT CHECK (engine_tier IN ('pro', 'lite_pro', 'lite_max', 'spitze', 'bunny', 'poop')),
+    engine_tier TEXT CHECK (engine_tier IS NULL OR engine_tier IN ('pro', 'lite_pro', 'lite_max', 'spitze', 'bunny', 'poop') OR engine_tier GLOB 'custom_[a-z0-9_]*'),
     status TEXT NOT NULL DEFAULT 'parsed' CHECK (status IN ('parsed', 'running', 'paused', 'completed', 'failed', 'cancelled')),
     phase TEXT NOT NULL DEFAULT 'ready',
     total_chapters INTEGER NOT NULL DEFAULT 0,
@@ -568,14 +568,20 @@ db.exec(`
   const codeTbl = db
     .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'translate_access_codes'")
     .get() as { sql?: string } | undefined;
-  if (codeTbl?.sql && (!codeTbl.sql.includes("'spitze'") || !codeTbl.sql.includes("'bunny'") || !codeTbl.sql.includes("'poop'"))) {
+  if (
+    codeTbl?.sql &&
+    (!codeTbl.sql.includes("'spitze'") ||
+      !codeTbl.sql.includes("'bunny'") ||
+      !codeTbl.sql.includes("'poop'") ||
+      !codeTbl.sql.includes('custom_'))
+  ) {
     db.exec(`
       PRAGMA foreign_keys = OFF;
       BEGIN;
       CREATE TABLE translate_access_codes_new (
         id TEXT PRIMARY KEY,
         code TEXT NOT NULL UNIQUE,
-        tier TEXT NOT NULL CHECK (tier IN ('pro', 'lite_pro', 'lite_max', 'spitze', 'bunny', 'poop')),
+        tier TEXT NOT NULL CHECK (tier IN ('pro', 'lite_pro', 'lite_max', 'spitze', 'bunny', 'poop') OR tier GLOB 'custom_[a-z0-9_]*'),
         duration_minutes INTEGER NOT NULL DEFAULT 10,
         label TEXT NOT NULL DEFAULT '',
         status TEXT NOT NULL DEFAULT 'live' CHECK (status IN ('draft', 'live', 'revoked')),
@@ -622,6 +628,7 @@ db.exec(`
     (!jobsTbl.sql.includes("'spitze'") ||
       !jobsTbl.sql.includes("'bunny'") ||
       !jobsTbl.sql.includes("'poop'") ||
+      !jobsTbl.sql.includes('custom_') ||
       jobsTbl.sql.includes("DEFAULT 'Urdu'"))
   ) {
     db.exec(`
@@ -639,7 +646,7 @@ db.exec(`
         source_language TEXT NOT NULL DEFAULT 'auto',
         target_language TEXT NOT NULL DEFAULT 'German',
         mode TEXT CHECK (mode IN ('bilingual', 'only')),
-        engine_tier TEXT CHECK (engine_tier IN ('pro', 'lite_pro', 'lite_max', 'spitze', 'bunny', 'poop')),
+        engine_tier TEXT CHECK (engine_tier IS NULL OR engine_tier IN ('pro', 'lite_pro', 'lite_max', 'spitze', 'bunny', 'poop') OR engine_tier GLOB 'custom_[a-z0-9_]*'),
         status TEXT NOT NULL DEFAULT 'parsed' CHECK (status IN ('parsed', 'running', 'paused', 'completed', 'failed', 'cancelled')),
         phase TEXT NOT NULL DEFAULT 'ready',
         total_chapters INTEGER NOT NULL DEFAULT 0,

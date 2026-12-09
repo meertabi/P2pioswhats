@@ -54,9 +54,118 @@ import {
   type EpubSegment,
   type SupportedLanguage,
 } from './epub.ts';
+import {
+  getEngineConfig,
+  saveEngineConfig,
+  resetEngineConfig,
+  getEngineHistory,
+  restoreEngineVersion,
+  refreshEngineConfigFromCloud,
+  buildEngineSystemPrompt,
+  getDefaultTranslationPrompt,
+  getDefaultGlossaryPrompt,
+  getLockedFormatPreview,
+  fillPromptPlaceholders,
+  type ConfigurableEngine,
+  type EngineConfig,
+} from './translateEngineConfig.ts';
+import { refreshAdminSecretsFromCloud } from './adminSecrets.ts';
+import {
+  listCustomEngines,
+  getCustomEngine,
+  createCustomEngine,
+  updateCustomEngine,
+  addCustomEngineKey,
+  updateCustomEngineKey,
+  deleteCustomEngineKey,
+  setCustomEngineStatus,
+  deleteCustomEngine,
+  duplicateCustomEngine,
+  getCustomEngineHistory,
+  restoreCustomEngineVersion,
+  getCustomEngineStats,
+  resetCustomEngineStats,
+  getEngineTombstoneName,
+  ENGINE_PRESETS,
+  type CustomEngine,
+} from './customEngines.ts';
+import { callCustomEngineOnce, CustomEngineFatalError } from './customEngineClient.ts';
+import { createEnginesRouter, createCustomEnginesRouter } from './translateAdminRoutes.ts';
 
-export type EngineTier = 'pro' | 'lite_pro' | 'lite_max' | 'spitze' | 'bunny' | 'poop';
+export type BuiltInTier = 'pro' | 'lite_pro' | 'lite_max' | 'spitze' | 'bunny' | 'poop';
+export type EngineTier = BuiltInTier | `custom_${string}`;
 export type TranslationMode = 'bilingual' | 'only';
+
+export function isCustomTier(t: string): t is `custom_${string}` {
+  return typeof t === 'string' && t.startsWith('custom_');
+}
+
+export function isBuiltInTier(t: string): t is BuiltInTier {
+  return t === 'pro' || t === 'lite_pro' || t === 'lite_max' || t === 'spitze' || t === 'bunny' || t === 'poop';
+}
+
+export function isJsonPipelineTier(t: string): boolean {
+  return t === 'poop' || isCustomTier(t);
+}
+
+// Strictly masked labels for user-facing studio & API responses (NEVER reveal underlying AI/provider)
+const TIER_PUBLIC_LABELS: Record<BuiltInTier, string> = {
+  pro: 'Pro',
+  lite_pro: 'Lite Pro',
+  lite_max: 'Lite Max',
+  spitze: 'Spitze',
+  bunny: 'Bunny',
+  poop: 'Poop💩 (beta)',
+};
+
+// Admin-only labels shown inside /khuljasimsim so admin always knows which AI powers each tier
+const ADMIN_TIER_LABELS: Record<BuiltInTier, string> = {
+  pro: 'Pro (Gemini Hydrogen)',
+  lite_pro: 'Lite Pro (Gemini Flash-Lite)',
+  lite_max: 'Lite Max (DeepL API)',
+  spitze: 'Spitze (Groq 2nd Key)',
+  bunny: 'Bunny (A2Agent DeepSeek)',
+  poop: 'Poop💩 (beta) (Kira)',
+};
+
+export function getTierPublicLabel(t: string): string {
+  if (isBuiltInTier(t)) {
+    return TIER_PUBLIC_LABELS[t];
+  }
+  if (isCustomTier(t)) {
+    const custom = getCustomEngine(t);
+    if (custom) return custom.publicName;
+    const tombstone = getEngineTombstoneName(t);
+    if (tombstone) return tombstone;
+  }
+  return 'Engine';
+}
+
+export function getTierAdminLabel(t: string): string {
+  if (isBuiltInTier(t)) {
+    return ADMIN_TIER_LABELS[t];
+  }
+  if (isCustomTier(t)) {
+    const custom = getCustomEngine(t);
+    if (custom) return `${custom.publicName} (${custom.adminName})`;
+    const tombstone = getEngineTombstoneName(t);
+    if (tombstone) return `${tombstone} (Deleted)`;
+  }
+  return `Custom (${t})`;
+}
+
+export function parseTierInput(raw: unknown): EngineTier | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (isBuiltInTier(trimmed)) return trimmed;
+  if (isCustomTier(trimmed)) {
+    const custom = getCustomEngine(trimmed);
+    if (custom && custom.status !== 'disabled') {
+      return trimmed as `custom_${string}`;
+    }
+  }
+  return null;
+}
 
 export interface BookCharacter {
   name: string;
@@ -96,26 +205,6 @@ const DEVICE_COOKIE_MAX_AGE_SECONDS = 60 * 60 * 24 * 365;
 const TIER_TO_MODEL: Record<'pro' | 'lite_pro', string> = {
   pro: 'gemini-4-hydrogen',
   lite_pro: 'gemini-3.1-flash-lite',
-};
-
-// Strictly masked labels for user-facing studio & API responses (NEVER reveal underlying AI/provider)
-const TIER_PUBLIC_LABELS: Record<EngineTier, string> = {
-  pro: 'Pro',
-  lite_pro: 'Lite Pro',
-  lite_max: 'Lite Max',
-  spitze: 'Spitze',
-  bunny: 'Bunny',
-  poop: 'Poop💩 (beta)',
-};
-
-// Admin-only labels shown inside /khuljasimsim so admin always knows which AI powers each tier
-const ADMIN_TIER_LABELS: Record<EngineTier, string> = {
-  pro: 'Pro (Gemini Hydrogen)',
-  lite_pro: 'Lite Pro (Gemini Flash-Lite)',
-  lite_max: 'Lite Max (DeepL API)',
-  spitze: 'Spitze (Groq 2nd Key)',
-  bunny: 'Bunny (A2Agent DeepSeek)',
-  poop: 'Poop💩 (beta) (Kira)',
 };
 
 function isHttpsReq(req: Request): boolean {
@@ -513,7 +602,7 @@ function getDeviceActiveAccess(deviceHash: string, userId?: string | null): {
         unlocked: true,
         codeId: row.id,
         tier: row.tier,
-        tierLabel: TIER_PUBLIC_LABELS[row.tier],
+        tierLabel: getTierPublicLabel(row.tier),
         expiresAt: row.expires_at,
         remainingSeconds: Math.max(0, Math.floor((expMs - nowMs) / 1000)),
         label: row.label || null,
@@ -642,7 +731,7 @@ function serializeJobSummary(row: TranslateJobRow, checkpoint?: CheckpointFile |
     targetLanguage: row.target_language,
     mode: row.mode,
     engineTier: row.engine_tier,
-    engineTierLabel: row.engine_tier ? TIER_PUBLIC_LABELS[row.engine_tier] : null,
+    engineTierLabel: row.engine_tier ? getTierPublicLabel(row.engine_tier) : null,
     status: row.status,
     phase: row.phase,
     totalChapters: row.total_chapters,
@@ -767,9 +856,12 @@ async function callGemini(params: {
   prompt: string;
   responseMimeType?: string;
   controller: { paused: boolean; cancelled: boolean };
+  draftOverride?: Partial<EngineConfig>;
 }): Promise<string> {
   const ai = getGeminiClient();
-  const model = TIER_TO_MODEL[params.tier];
+  const savedCfg = getEngineConfig(params.tier);
+  const cfg = params.draftOverride ? { ...savedCfg, ...params.draftOverride } : savedCfg;
+  const model = cfg.model || TIER_TO_MODEL[params.tier];
   const retryDelaysMs = [800, 1600, 3200, 6400, 12000];
 
   let lastErr: unknown;
@@ -875,20 +967,28 @@ async function callGroqTranslate(params: {
   prompt: string;
   responseMimeType?: string;
   controller: { paused: boolean; cancelled: boolean };
+  draftOverride?: Partial<EngineConfig>;
 }): Promise<string> {
   const apiKey = process.env.GROQ_TRANSLATE_API_KEY?.trim();
   if (!apiKey) {
     throw new Error('Spitze engine API credentials (GROQ_TRANSLATE_API_KEY) are not configured on the server.');
   }
 
-  const discovered = await discoverSpitzeGroqModels(apiKey);
-  const ordered =
-    discovered.length > 0
-      ? [
-          ...SPITZE_MODEL_PRIORITY.filter((m) => discovered.includes(m)),
-          ...discovered.filter((m) => !SPITZE_MODEL_PRIORITY.includes(m)),
-        ]
-      : [...SPITZE_MODEL_PRIORITY];
+  const savedCfg = getEngineConfig('spitze');
+  const cfg = params.draftOverride ? { ...savedCfg, ...params.draftOverride } : savedCfg;
+  const userFallback = cfg.fallbackModels && cfg.fallbackModels.length > 0 ? cfg.fallbackModels : SPITZE_MODEL_PRIORITY;
+  const discovered = cfg.allowAutoDiscovery !== false ? await discoverSpitzeGroqModels(apiKey) : [];
+
+  const baseList = cfg.model ? [cfg.model, ...userFallback] : userFallback;
+  const ordered: string[] = [];
+  for (const m of baseList) {
+    if (!ordered.includes(m)) ordered.push(m);
+  }
+  if (cfg.allowAutoDiscovery !== false) {
+    for (const m of discovered) {
+      if (!ordered.includes(m)) ordered.push(m);
+    }
+  }
 
   const wantJson = params.responseMimeType === 'application/json';
   const maxPasses = 4;
@@ -919,7 +1019,7 @@ async function callGroqTranslate(params: {
             { role: 'system', content: params.systemInstruction },
             { role: 'user', content: params.prompt },
           ],
-          temperature: 0.35,
+          temperature: cfg.temperature ?? 0.35,
           max_completion_tokens: model.includes('qwen3') ? 750 : 2048,
         };
         if (useJsonMode) {
@@ -1068,20 +1168,28 @@ async function callA2AgentDeepSeek(params: {
   prompt: string;
   responseMimeType?: string;
   controller: { paused: boolean; cancelled: boolean };
+  draftOverride?: Partial<EngineConfig>;
 }): Promise<string> {
   const apiKey = process.env.A2AGENT_API_KEY?.trim();
   if (!apiKey) {
     throw new Error('Bunny translation engine API credentials are not configured on the server.');
   }
 
-  const discovered = await discoverBunnyDeepSeekModels(apiKey);
-  const ordered =
-    discovered.length > 0
-      ? [
-          ...BUNNY_MODEL_PRIORITY.filter((m) => discovered.includes(m)),
-          ...discovered.filter((m) => !BUNNY_MODEL_PRIORITY.includes(m)),
-        ]
-      : [...BUNNY_MODEL_PRIORITY];
+  const savedCfg = getEngineConfig('bunny');
+  const cfg = params.draftOverride ? { ...savedCfg, ...params.draftOverride } : savedCfg;
+  const userFallback = cfg.fallbackModels && cfg.fallbackModels.length > 0 ? cfg.fallbackModels : BUNNY_MODEL_PRIORITY;
+  const discovered = cfg.allowAutoDiscovery !== false ? await discoverBunnyDeepSeekModels(apiKey) : [];
+
+  const baseList = cfg.model ? [cfg.model, ...userFallback] : userFallback;
+  const ordered: string[] = [];
+  for (const m of baseList) {
+    if (!ordered.includes(m)) ordered.push(m);
+  }
+  if (cfg.allowAutoDiscovery !== false) {
+    for (const m of discovered) {
+      if (!ordered.includes(m)) ordered.push(m);
+    }
+  }
 
   const wantJson = params.responseMimeType === 'application/json';
   const maxPasses = 4;
@@ -1115,7 +1223,7 @@ async function callA2AgentDeepSeek(params: {
           max_tokens: 4096,
         };
         if (includeTemperature && !model.includes('reasoner')) {
-          body.temperature = 0.35;
+          body.temperature = cfg.temperature ?? 0.35;
         }
         if (useJsonMode && !model.includes('reasoner')) {
           body.response_format = { type: 'json_object' };
@@ -1208,13 +1316,20 @@ async function callA2AgentDeepSeek(params: {
 // "Poop💩 (beta)" TRANSLATION ENGINE (Strictly isolated to tier === 'poop')
 // ============================================================================
 
-const KIRA_MODEL_ID = 'stealth-tinsel-alpha';
 const KIRA_CONNECT_TIMEOUT_MS = 30_000;
 const KIRA_TOTAL_TIMEOUT_MS = 300_000;
 
 type KiraReasoningEffort = 'low' | 'medium' | 'high';
 
+function getKiraModelId(): string {
+  return getEngineConfig('poop').model || (process.env.KIRA_MODEL || '').trim() || 'subq-savant-1.4';
+}
+
 function getKiraReasoningEffort(): KiraReasoningEffort {
+  const cfg = getEngineConfig('poop');
+  if (cfg.reasoningEffort === 'low' || cfg.reasoningEffort === 'medium' || cfg.reasoningEffort === 'high') {
+    return cfg.reasoningEffort;
+  }
   const raw = process.env.KIRA_REASONING_EFFORT?.trim().toLowerCase();
   if (raw === 'low' || raw === 'medium' || raw === 'high') {
     return raw;
@@ -1223,6 +1338,10 @@ function getKiraReasoningEffort(): KiraReasoningEffort {
 }
 
 function getKiraConcurrency(): number {
+  const cfg = getEngineConfig('poop');
+  if (typeof cfg.concurrency === 'number' && cfg.concurrency >= 1 && cfg.concurrency <= 8) {
+    return cfg.concurrency;
+  }
   const raw = Number.parseInt(process.env.KIRA_CONCURRENCY || '8', 10);
   if (!Number.isFinite(raw)) return 8;
   return Math.min(8, Math.max(1, raw));
@@ -1345,38 +1464,11 @@ function buildKiraSystemPrompt(
   targetLanguage: SupportedLanguage,
   glossaryText: string
 ): string {
-  const srcLabel = sourceLanguage && sourceLanguage !== 'auto' ? sourceLanguage : 'the source language';
-  return [
-    `You are an expert literary translator translating from ${srcLabel} into ${targetLanguage}.`,
-    `Write like a professional published translation: natural, fluent, emotionally faithful, as if the`,
-    `text had been written in ${targetLanguage}. Never translate word for word.`,
-    '',
-    'RULES',
-    `1. Translate 100% of every input paragraph into natural ${targetLanguage}. NEVER skip a paragraph, NEVER leave sentences untranslated in ${srcLabel}, and NEVER refuse, truncate, summarize, or omit content.`,
-    '2. Translate meaning, not words. Idioms and phrasal verbs by meaning:',
-    '   "I could tell" = I noticed/sensed (not "I was able to tell");',
-    '   "change one\'s mind" = change one\'s decision; "after all" = anyway / as expected (not "at the end");',
-    '   "the other day" = a few days ago (not "the second day"); "by any chance" = perhaps / is it that;',
-    '   "call out / call someone over" = shout to / summon (a phone call only if a phone is involved);',
-    '   "Hey!" is an interjection, never transliterate it. Watch homographs (maze/desk, tear/tear).',
-    '3. Names and honorifics stay intact: -san, -kun, -chan, -senpai, -sensei, -sama are kept',
-    `   and written in the ${targetLanguage} script. Never alter character names; follow the glossary spelling.`,
-    '4. Grammatical gender: for languages with gendered verbs or adjectives (Urdu, Hindi, French, German,',
-    '   Spanish, Arabic, etc.), work out from the context who is speaking and who is addressed, and make',
-    '   the grammar agree. Female characters must never get masculine forms, and vice versa.',
-    '5. Register: teenage dialogue is casual and spoken, not formal or literary. Polite forms only where',
-    '   the original is polite. Keep each character\'s speech style consistent: German du/Sie, French tu/vous, Urdu/Hindi tum/aap.',
-    '6. Keep every number, name, URL, quote, and nuance faithfully. No translator notes or commentary.',
-    '7. Language-specific style:',
-    '   Urdu: natural fluent Urdu (اردو), proper Urdu punctuation and full stop "۔".',
-    '   Hindi: everyday Devanagari Hindi, not overly Sanskritised.',
-    '   German: „…" quotation marks. French: « … » with correct spacing before ! ? : ;',
-    `   ${targetLanguage}: idiomatic, smooth prose.`,
-    '8. Output ONLY the requested JSON object: {"t":[{"id":"...","text":"..."}]}.',
-    '',
-    `GLOSSARY (source → ${targetLanguage}; (f)=female, (m)=male):`,
-    glossaryText || 'none',
-  ].join('\n');
+  return buildEngineSystemPrompt('poop', {
+    sourceLanguage,
+    targetLanguage,
+    glossaryText,
+  });
 }
 
 function getNonLatinScriptRegex(targetLanguage: SupportedLanguage): RegExp | null {
@@ -1552,6 +1644,7 @@ async function callKiraStreamingOnce(params: {
   systemPrompt: string;
   userPrompt: string;
   controller: { paused: boolean; cancelled: boolean };
+  draftOverride?: Partial<EngineConfig>;
 }): Promise<string> {
   const { apiKey, endpointUrl } = getKiraCredentials();
 
@@ -1583,11 +1676,13 @@ async function callKiraStreamingOnce(params: {
       throw new Error(params.controller.cancelled ? 'JOB_CANCELLED' : 'JOB_PAUSED');
     }
 
+    const savedCfg = getEngineConfig('poop');
+    const cfg = params.draftOverride ? { ...savedCfg, ...params.draftOverride } : savedCfg;
     const payload = {
-      model: KIRA_MODEL_ID,
+      model: cfg.model || getKiraModelId(),
       stream: true,
-      temperature: 0.3,
-      reasoning_effort: getKiraReasoningEffort(),
+      temperature: cfg.temperature ?? 0.3,
+      reasoning_effort: cfg.reasoningEffort || getKiraReasoningEffort(),
       messages: [
         { role: 'system', content: params.systemPrompt },
         { role: 'user', content: params.userPrompt },
@@ -1738,8 +1833,10 @@ async function callKiraStreamingOnce(params: {
 async function callKiraWithRetry<T>(params: {
   controller: { paused: boolean; cancelled: boolean };
   execute: () => Promise<T>;
+  maxRetries?: number;
 }): Promise<T> {
-  const backoffsMs = [2000, 6000];
+  const max = params.maxRetries ?? 2;
+  const backoffsMs = [2000, 6000, 15000, 30000].slice(0, max);
   let lastErr: unknown;
 
   for (let attempt = 0; attempt <= backoffsMs.length; attempt += 1) {
@@ -1751,7 +1848,12 @@ async function callKiraWithRetry<T>(params: {
     } catch (err) {
       lastErr = err;
       const msg = err instanceof Error ? err.message : String(err || '');
-      if (msg === 'JOB_PAUSED' || msg === 'JOB_CANCELLED' || err instanceof KiraFatalConfigError) {
+      if (
+        msg === 'JOB_PAUSED' ||
+        msg === 'JOB_CANCELLED' ||
+        err instanceof KiraFatalConfigError ||
+        err instanceof CustomEngineFatalError
+      ) {
         throw err;
       }
       if (attempt < backoffsMs.length) {
@@ -1762,7 +1864,7 @@ async function callKiraWithRetry<T>(params: {
     }
   }
 
-  throw lastErr instanceof Error ? lastErr : new Error('Poop💩 (beta) translation request failed.');
+  throw lastErr instanceof Error ? lastErr : new Error('Translation request failed.');
 }
 
 async function callLlmEngine(params: {
@@ -1948,7 +2050,7 @@ async function generateBookContextPass1(params: {
     };
   }
 
-  if (params.tier === 'poop') {
+  if (isJsonPipelineTier(params.tier)) {
     const emptyFallback: BookContext = {
       translatedTitle: params.title,
       summary: '',
@@ -1973,11 +2075,13 @@ async function generateBookContextPass1(params: {
     ].join('\n');
 
     try {
+      const runtime = getJsonRuntime(params.tier);
       const rawText = await callKiraWithRetry({
         controller: params.controller,
+        maxRetries: runtime.maxRetries,
         execute: async () => {
-          const text = await callKiraStreamingOnce({
-            systemPrompt: `You extract a consistent literary glossary and character list for translating into ${params.targetLanguage}. Output ONLY valid JSON.`,
+          const text = await runtime.callOnce({
+            systemPrompt: runtime.glossarySystemPrompt(params.targetLanguage),
             userPrompt: prompt,
             controller: params.controller,
           });
@@ -2018,6 +2122,7 @@ async function generateBookContextPass1(params: {
     } catch (err) {
       if (
         err instanceof KiraFatalConfigError ||
+        err instanceof CustomEngineFatalError ||
         (err instanceof Error && (err.message === 'JOB_PAUSED' || err.message === 'JOB_CANCELLED'))
       ) {
         throw err;
@@ -2026,11 +2131,15 @@ async function generateBookContextPass1(params: {
     }
   }
 
-  const systemInstruction = [
-    `You are an elite literary translator and terminology architect translating "${params.title}" into ${params.targetLanguage}.`,
-    getHonorificInstructions(params.targetLanguage),
-    'Return ONLY valid JSON matching the requested schema with no markdown fences.',
-  ].join('\n\n');
+  const cfg = (params.tier === 'pro' || params.tier === 'lite_pro' || params.tier === 'spitze' || params.tier === 'bunny')
+    ? getEngineConfig(params.tier)
+    : null;
+  const rawGlossaryPrompt = cfg?.glossaryPrompt || getDefaultGlossaryPrompt(params.tier);
+  const systemInstruction = fillPromptPlaceholders(rawGlossaryPrompt, {
+    targetLanguage: params.targetLanguage,
+    title: params.title,
+    isPoopOrJson: false,
+  });
 
   const prompt = [
     `Analyze the opening material of this book (${params.sourceLanguage} -> ${params.targetLanguage}) and build a consistent Book Context & Glossary.`,
@@ -2092,7 +2201,7 @@ async function enrichGlossaryForChapter(params: {
   existingContext: BookContext;
   controller: { paused: boolean; cancelled: boolean };
 }): Promise<BookContext> {
-  if (params.tier === 'lite_max' || params.tier === 'poop' || !params.chapterSample.trim()) {
+  if (params.tier === 'lite_max' || isJsonPipelineTier(params.tier) || !params.chapterSample.trim()) {
     return params.existingContext;
   }
   const knownTerms = new Set([
@@ -2227,15 +2336,10 @@ async function translateBatchSegments(params: {
     return map;
   }
 
-  const systemInstruction = [
-    `You are an award-winning literary translator translating from ${params.sourceLanguage} into ${params.targetLanguage}.`,
-    getHonorificInstructions(params.targetLanguage),
-    'FORMATTING RULES:',
-    '- Each input paragraph is wrapped as [[N]]...[[/N]].',
-    '- Output EVERY paragraph strictly in the same format [[N]]translated text[[/N]], preserving the exact index numbers.',
-    '- Preserve subtle inline emphasis tags (<em>, <strong>, <i>, <b>) naturally where present in the source. Do NOT add markdown, headings, notes, or explanations outside [[N]]...[[/N]] blocks.',
-    '- Keep character names, honorifics, and terms strictly consistent with the Book Context & Glossary.',
-  ].join('\n\n');
+  const systemInstruction = buildEngineSystemPrompt(params.tier, {
+    sourceLanguage: params.sourceLanguage,
+    targetLanguage: params.targetLanguage,
+  });
 
   const continuityBlock =
     params.continuitySegments.length > 0
@@ -2423,17 +2527,101 @@ function buildKiraUserPrompt(params: {
   ].join('\n');
 }
 
-async function runKiraBookTranslation(params: {
+export interface JsonEngineRuntime {
+  callOnce: (params: {
+    systemPrompt: string;
+    userPrompt: string;
+    controller: { paused: boolean; cancelled: boolean };
+  }) => Promise<string>;
+  concurrency: number;
+  batchParagraphs: number;
+  batchMaxChars: number;
+  maxRetries: number;
+  buildSystemPrompt: (sourceLanguage: string, targetLanguage: SupportedLanguage, glossaryText: string) => string;
+  glossarySystemPrompt: (targetLanguage: SupportedLanguage) => string;
+  label: string;
+  engineId: EngineTier;
+}
+
+function kiraRuntime(): JsonEngineRuntime {
+  return {
+    callOnce: async (p) => callKiraStreamingOnce(p),
+    concurrency: getKiraConcurrency(),
+    batchParagraphs: 3,
+    batchMaxChars: 2000,
+    maxRetries: 4,
+    buildSystemPrompt: (src, tgt, gloss) =>
+      buildEngineSystemPrompt('poop', { sourceLanguage: src, targetLanguage: tgt, glossaryText: gloss }),
+    glossarySystemPrompt: (tgt) =>
+      fillPromptPlaceholders(getEngineConfig('poop').glossaryPrompt || getDefaultGlossaryPrompt('poop'), {
+        targetLanguage: tgt,
+        isPoopOrJson: true,
+      }),
+    label: 'Poop💩 (beta)',
+    engineId: 'poop',
+  };
+}
+
+function customRuntime(engine: CustomEngine): JsonEngineRuntime {
+  return {
+    callOnce: async (p) => {
+      const res = await callCustomEngineOnce({
+        engine,
+        systemPrompt: p.systemPrompt,
+        userPrompt: p.userPrompt,
+        controller: p.controller,
+      });
+      return res.content;
+    },
+    concurrency: engine.concurrency,
+    batchParagraphs: engine.batchParagraphs,
+    batchMaxChars: engine.batchMaxChars,
+    maxRetries: engine.maxRetries,
+    buildSystemPrompt: (src, tgt, gloss) =>
+      buildEngineSystemPrompt(engine.id, {
+        sourceLanguage: src,
+        targetLanguage: tgt,
+        glossaryText: gloss,
+        customPromptOverride: engine.translationPrompt,
+      }),
+    glossarySystemPrompt: (tgt) =>
+      fillPromptPlaceholders(engine.glossaryPrompt || getDefaultGlossaryPrompt(engine.id), {
+        targetLanguage: tgt,
+        isPoopOrJson: true,
+      }),
+    label: engine.publicName,
+    engineId: engine.id as EngineTier,
+  };
+}
+
+export function getJsonRuntime(tier: EngineTier): JsonEngineRuntime {
+  if (tier === 'poop') {
+    return kiraRuntime();
+  }
+  if (isCustomTier(tier)) {
+    const custom = getCustomEngine(tier);
+    if (!custom || custom.status === 'disabled') {
+      throw new CustomEngineFatalError(
+        `Translation engine "${custom?.publicName || tier}" is currently disabled or unavailable.`
+      );
+    }
+    return customRuntime(custom);
+  }
+  throw new Error(`Tier ${tier} is not a JSON batch pipeline engine.`);
+}
+
+async function runJsonBatchTranslation(params: {
   jobId: string;
   row: TranslateJobRow;
   checkpoint: CheckpointFile;
   sourceLanguage: string;
   targetLanguage: SupportedLanguage;
   controller: { paused: boolean; cancelled: boolean };
+  runtime: JsonEngineRuntime;
 }): Promise<void> {
-  const { jobId, row, checkpoint, sourceLanguage, targetLanguage, controller } = params;
+  const { jobId, row, checkpoint, sourceLanguage, targetLanguage, controller, runtime } = params;
   const glossaryText = buildKiraGlossaryBlock(checkpoint.bookContext);
-  const systemPrompt = buildKiraSystemPrompt(sourceLanguage, targetLanguage, glossaryText);
+  const systemPrompt = runtime.buildSystemPrompt(sourceLanguage, targetLanguage, glossaryText);
 
   type SegPointer = { chIdx: number; segIdx: number };
   const pending: SegPointer[] = [];
@@ -2466,11 +2654,11 @@ async function runKiraBookTranslation(params: {
     status: 'running',
     phase: 'translating',
     errorMessage: null,
-    engineTier: 'poop',
+    engineTier: runtime.engineId,
   });
   broadcastJobEvent(jobId, 'progress', serializeJobSummary(initRow, checkpoint));
 
-  const configuredConcurrency = getKiraConcurrency();
+  const configuredConcurrency = runtime.concurrency;
   const workerCount = Math.min(configuredConcurrency, Math.max(1, pending.length));
   const sliceSize = Math.ceil(pending.length / workerCount);
 
@@ -2489,7 +2677,7 @@ async function runKiraBookTranslation(params: {
       status: 'running',
       phase: 'translating',
       errorMessage: null,
-      engineTier: 'poop',
+      engineTier: runtime.engineId,
     });
     const now = Date.now();
     if (forceBroadcast || now - lastBroadcastAt >= 450) {
@@ -2523,6 +2711,7 @@ async function runKiraBookTranslation(params: {
     try {
       const singleTranslations = await callKiraWithRetry({
         controller,
+        maxRetries: runtime.maxRetries,
         execute: async () => {
           const basePrompt = buildKiraUserPrompt({
             targetLanguage,
@@ -2530,7 +2719,7 @@ async function runKiraBookTranslation(params: {
             items: [{ id: item.id, text: item.sourceText }],
           });
           const userPrompt = extraDirective ? `${extraDirective}\n\n${basePrompt}` : basePrompt;
-          const raw = await callKiraStreamingOnce({
+          const raw = await runtime.callOnce({
             systemPrompt,
             userPrompt,
             controller,
@@ -2565,6 +2754,7 @@ async function runKiraBookTranslation(params: {
     } catch (singleErr) {
       if (
         singleErr instanceof KiraFatalConfigError ||
+        singleErr instanceof CustomEngineFatalError ||
         (singleErr instanceof Error &&
           (singleErr.message === 'JOB_PAUSED' || singleErr.message === 'JOB_CANCELLED'))
       ) {
@@ -2575,7 +2765,7 @@ async function runKiraBookTranslation(params: {
         .replace(/stealth-tinsel-alpha|kira/gi, 'engine')
         .slice(0, 180);
       console.warn(
-        `[translate-poop] Single paragraph ${item.id} failed after retries:`,
+        `[translate-json] Single paragraph ${item.id} failed after retries:`,
         lastErrorReason
       );
       (item.seg as EpubSegment).failed = true;
@@ -2613,14 +2803,18 @@ async function runKiraBookTranslation(params: {
         throw new Error('ACCESS_EXPIRED');
       }
 
-      // Build batch of at most 3 contiguous paragraphs within the same chapter & ~2000 chars budget
+      // Build batch of at most runtime.batchParagraphs contiguous paragraphs & ~batchMaxChars budget
       const batchPtrs: SegPointer[] = [];
       const currentChIdx = slice[cursor].chIdx;
       let batchChars = 0;
-      while (cursor < slice.length && batchPtrs.length < 3 && slice[cursor].chIdx === currentChIdx) {
+      while (
+        cursor < slice.length &&
+        batchPtrs.length < runtime.batchParagraphs &&
+        slice[cursor].chIdx === currentChIdx
+      ) {
         const cand = checkpoint.chapters[slice[cursor].chIdx].segments[slice[cursor].segIdx];
         const candLen = (cand.plainText || cand.sourceHtml || '').length;
-        if (batchPtrs.length > 0 && (batchChars + candLen > 2000 || candLen > 1200)) {
+        if (batchPtrs.length > 0 && (batchChars + candLen > runtime.batchMaxChars || candLen > 1200)) {
           break;
         }
         batchPtrs.push(slice[cursor]);
@@ -2643,13 +2837,14 @@ async function runKiraBookTranslation(params: {
         try {
           const batchTranslations = await callKiraWithRetry({
             controller,
+            maxRetries: runtime.maxRetries,
             execute: async () => {
               const userPrompt = buildKiraUserPrompt({
                 targetLanguage,
                 continuity,
                 items: batchItems.map((it) => ({ id: it.id, text: it.sourceText })),
               });
-              const raw = await callKiraStreamingOnce({
+              const raw = await runtime.callOnce({
                 systemPrompt,
                 userPrompt,
                 controller,
@@ -2702,6 +2897,7 @@ async function runKiraBookTranslation(params: {
         } catch (batchErr) {
           if (
             batchErr instanceof KiraFatalConfigError ||
+            batchErr instanceof CustomEngineFatalError ||
             (batchErr instanceof Error &&
               (batchErr.message === 'JOB_PAUSED' || batchErr.message === 'JOB_CANCELLED'))
           ) {
@@ -2711,7 +2907,7 @@ async function runKiraBookTranslation(params: {
           if (remainingItems.length > 0) {
             const bMsg = batchErr instanceof Error ? batchErr.message : String(batchErr || '');
             console.warn(
-              `[translate-poop] Batch fallback -> retrying ${remainingItems.length}/${batchItems.length} remaining paragraphs:`,
+              `[translate-json] Batch fallback -> retrying ${remainingItems.length}/${batchItems.length} remaining paragraphs:`,
               bMsg.replace(/stealth-tinsel-alpha|kira/gi, 'engine').slice(0, 160)
             );
             for (const item of remainingItems) {
@@ -2736,7 +2932,7 @@ async function runKiraBookTranslation(params: {
   // Pass 2: Rescue sweep for any individual failed paragraphs with explicit corrective directive
   if (failedPtrMap.size > 0) {
     const rescueList = Array.from(failedPtrMap.values());
-    console.log(`[translate-poop] Running rescue sweep for ${rescueList.length} failed paragraphs...`);
+    console.log(`[translate-json] Running rescue sweep for ${rescueList.length} failed paragraphs...`);
     const rescueWorkers = Math.min(2, rescueList.length);
     let rCursor = 0;
     const runRescueWorker = async () => {
@@ -2748,19 +2944,19 @@ async function runKiraBookTranslation(params: {
         }
         const item = makeItemForPtr(ptr);
         const ch = checkpoint.chapters[ptr.chIdx];
-        const ctx: { source: string; translated: string }[] = [];
-        for (let p = Math.max(0, ptr.segIdx - 2); p < ptr.segIdx; p += 1) {
-          const prevSeg = ch.segments[p];
-          const trPlain = prevSeg.translatedHtml ? prevSeg.translatedHtml.replace(/<[^>]+>/g, '').trim() : '';
-          if (prevSeg.plainText.trim() && trPlain) {
-            ctx.push({ source: prevSeg.plainText.trim(), translated: trPlain });
-          }
+        const prevSeg = ptr.segIdx > 0 ? ch.segments[ptr.segIdx - 1] : null;
+        const prevContext: { source: string; translated: string }[] = [];
+        if (prevSeg && prevSeg.translatedHtml) {
+          prevContext.push({
+            source: prevSeg.plainText || '',
+            translated: prevSeg.translatedHtml.replace(/<[^>]+>/g, '').trim(),
+          });
         }
-        await translateOneItemAlone(
-          item,
-          ctx,
-          `CRITICAL RETRY: Translate this paragraph completely into natural ${targetLanguage}. Do NOT copy source text untranslated, do NOT output empty text, and return valid JSON {"t":[{"id":"${item.id}","text":"..."}]}.`
-        );
+        const directive =
+          'CRITICAL: Return ONLY {"t":[{"id":"' +
+          item.id +
+          '","text":"..."}]}. DO NOT explain, summarize, or output preamble.';
+        await translateOneItemAlone(item, prevContext, directive);
         persistCheckpointProgress(false);
       }
     };
@@ -2783,8 +2979,8 @@ async function runKiraBookTranslation(params: {
     }
     throw new Error(
       lastErrorReason
-        ? `Poop💩 (beta) could not translate ${remainingFailed.length}/${pending.length} paragraphs (${translatedInRun} succeeded): ${lastErrorReason}`
-        : `Poop💩 (beta) translation incomplete (${translatedInRun}/${pending.length} succeeded).`
+        ? `${runtime.label} could not translate ${remainingFailed.length}/${pending.length} paragraphs (${translatedInRun} succeeded): ${lastErrorReason}`
+        : `${runtime.label} translation incomplete (${translatedInRun}/${pending.length} succeeded).`
     );
   }
 
@@ -2804,9 +3000,26 @@ async function runKiraBookTranslation(params: {
   persistCheckpointProgress(true);
 }
 
+export async function runKiraBookTranslation(params: {
+  jobId: string;
+  row: TranslateJobRow;
+  checkpoint: CheckpointFile;
+  sourceLanguage: string;
+  targetLanguage: SupportedLanguage;
+  controller: { paused: boolean; cancelled: boolean };
+}): Promise<void> {
+  return runJsonBatchTranslation({
+    ...params,
+    runtime: kiraRuntime(),
+  });
+}
+
 async function runWithAutoResume(jobId: string): Promise<void> {
   const existingCtrl = activeJobControllers.get(jobId);
   if (existingCtrl?.running) return;
+
+  void refreshEngineConfigFromCloud().catch(() => {});
+  void refreshAdminSecretsFromCloud().catch(() => {});
 
   const controller = { paused: false, cancelled: false, running: true };
   activeJobControllers.set(jobId, controller);
@@ -2896,15 +3109,17 @@ async function runWithAutoResume(jobId: string): Promise<void> {
       broadcastJobEvent(jobId, 'context', serializeJobSummary(postCtxRow, checkpoint));
     }
 
-    // Pass 2: Strictly isolated Kira worker pipeline ONLY for 'poop' tier
-    if (tier === 'poop') {
-      await runKiraBookTranslation({
+    // Pass 2: Strictly isolated JSON batch pipeline for 'poop' or custom engines
+    if (isJsonPipelineTier(tier)) {
+      const runtime = getJsonRuntime(tier);
+      await runJsonBatchTranslation({
         jobId,
         row,
         checkpoint,
         sourceLanguage,
         targetLanguage,
         controller,
+        runtime,
       });
     } else {
       // Pass 2: Sequential chapter-by-chapter & batch translation (existing engines unchanged)
@@ -2924,14 +3139,16 @@ async function runWithAutoResume(jobId: string): Promise<void> {
         if (!freshAccess.unlocked || !freshAccess.tier) {
           throw new Error('ACCESS_EXPIRED');
         }
-        if (freshAccess.tier === 'poop') {
-          await runKiraBookTranslation({
+        if (isJsonPipelineTier(freshAccess.tier)) {
+          const runtime = getJsonRuntime(freshAccess.tier);
+          await runJsonBatchTranslation({
             jobId,
             row,
             checkpoint,
             sourceLanguage,
             targetLanguage,
             controller,
+            runtime,
           });
           break;
         }
@@ -2975,7 +3192,7 @@ async function runWithAutoResume(jobId: string): Promise<void> {
           if (!stepAccess.unlocked || !stepAccess.tier) {
             throw new Error('ACCESS_EXPIRED');
           }
-          if (stepAccess.tier === 'poop') {
+          if (isJsonPipelineTier(stepAccess.tier)) {
             break;
           }
 
@@ -3249,12 +3466,17 @@ async function runWithAutoResume(jobId: string): Promise<void> {
       }
       writeCheckpointAtomic(jobId, checkpoint);
       maybeSyncCheckpointToCloud(jobId, checkpoint, true);
+      const isCustomFatal = err instanceof CustomEngineFatalError;
+      const isKeyErr = msg.includes('API credentials') || msg.includes('not configured');
+      const errDisplay = isCustomFatal
+        ? 'Engine temporarily unavailable — your progress is saved.'
+        : isKeyErr
+          ? msg
+          : `Auto-paused after retries (${msg}). Your chapter progress is saved—press Resume anytime.`;
       const errRow = persistJobProgressToDb(jobId, checkpoint, {
         status: 'paused',
         phase: 'paused',
-        errorMessage: msg.includes('API credentials')
-          ? msg
-          : `Auto-paused after retries (${msg}). Your chapter progress is saved—press Resume anytime.`,
+        errorMessage: errDisplay,
       });
       await persistTranslateJobToCloud(jobId).catch(() => {});
       broadcastJobEvent(jobId, 'paused', serializeJobSummary(errRow, checkpoint));
@@ -4653,8 +4875,8 @@ function serializeAdminCode(row: TranslateCodeRow) {
     id: row.id,
     code: row.code,
     tier: row.tier,
-    tierLabel: TIER_PUBLIC_LABELS[row.tier],
-    adminTierLabel: ADMIN_TIER_LABELS[row.tier],
+    tierLabel: getTierPublicLabel(row.tier),
+    adminTierLabel: getTierAdminLabel(row.tier),
     durationMinutes: row.duration_minutes,
     label: row.label,
     status: row.status,
@@ -4672,6 +4894,33 @@ export function createKhuljasimsimTranslateRouter(): express.Router {
   const router = express.Router();
   router.use(requireAdmin);
 
+  // Mount Admin Translation Engine management routes
+  router.use(
+    '/engines',
+    createEnginesRouter({
+      getKiraModelId,
+      getKiraReasoningEffort,
+      getKiraConcurrency,
+      resolveKiraEndpointUrl,
+      getKiraCredentials,
+      callKiraStreamingOnce,
+      validateAndParseKiraBatch,
+      buildKiraUserPrompt,
+      callGemini,
+      callGroqTranslate,
+      callA2AgentDeepSeek,
+      getGeminiClient,
+    })
+  );
+
+  router.use(
+    '/custom-engines',
+    createCustomEnginesRouter({
+      buildKiraUserPrompt,
+      validateAndParseKiraBatch,
+    })
+  );
+
   router.get('/codes', (_req, res) => {
     const rows = db
       .prepare('SELECT * FROM translate_access_codes ORDER BY created_at DESC LIMIT 200')
@@ -4688,6 +4937,13 @@ export function createKhuljasimsimTranslateRouter(): express.Router {
             (process.env.KIRA_API_URL?.trim() || process.env.KIRA_BASE_URL?.trim())
         ),
         b2Configured: isB2Configured(),
+        engineModels: {
+          pro: getEngineConfig('pro').model || TIER_TO_MODEL.pro,
+          lite_pro: getEngineConfig('lite_pro').model || TIER_TO_MODEL.lite_pro,
+          spitze: getEngineConfig('spitze').model || SPITZE_MODEL_PRIORITY[0],
+          bunny: getEngineConfig('bunny').model || BUNNY_MODEL_PRIORITY[0],
+          poop: getKiraModelId(),
+        },
       },
     });
   });
@@ -4706,18 +4962,12 @@ export function createKhuljasimsimTranslateRouter(): express.Router {
         ? Math.min(50, Math.max(1, Math.floor(body.count)))
         : 1;
 
-    const tier: EngineTier =
-      body.tier === 'poop'
-        ? 'poop'
-        : body.tier === 'bunny'
-          ? 'bunny'
-          : body.tier === 'spitze'
-            ? 'spitze'
-            : body.tier === 'lite_max'
-              ? 'lite_max'
-              : body.tier === 'lite_pro'
-                ? 'lite_pro'
-                : 'pro';
+    const parsedTier = parseTierInput(body.tier);
+    if (!parsedTier) {
+      res.status(400).json({ error: 'Invalid or unknown translation engine tier.' });
+      return;
+    }
+    const tier: EngineTier = parsedTier;
 
     const durationMinutes =
       typeof body.durationMinutes === 'number' && Number.isFinite(body.durationMinutes)

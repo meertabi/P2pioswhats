@@ -6,6 +6,7 @@ import {
   Ban,
   BookOpen,
   CheckCircle2,
+  Cpu,
   Crown,
   Database,
   Download,
@@ -46,6 +47,7 @@ import { formatFileSize } from '../lib/validation.ts';
 import { AdminAppReleasesTab } from '../components/AdminAppReleasesTab.tsx';
 import { AdminExclusivesTab } from '../components/AdminExclusivesTab.tsx';
 import { AdminTranslateCodesTab } from '../components/AdminTranslateCodesTab.tsx';
+import { AdminTranslationEnginesTab } from '../components/AdminTranslationEnginesTab.tsx';
 import { AdminApiKeysTab } from '../components/AdminApiKeysTab.tsx';
 import { Avatar } from '../components/Avatar.tsx';
 import { BrandLogo } from '../components/BrandLogo.tsx';
@@ -374,6 +376,7 @@ type AdminTab =
   | 'realtime'
   | 'exclusives'
   | 'translate'
+  | 'engines'
   | 'apikeys'
   | 'releases'
   | 'reports'
@@ -1076,6 +1079,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                 { id: 'realtime', label: 'Realtime Messaging', icon: Wifi },
                 { id: 'exclusives', label: 'P2P Exclusives', icon: Sparkles },
                 { id: 'translate', label: 'AI Translate Codes', icon: BookOpen },
+                { id: 'engines', label: 'Translation Engines', icon: Cpu },
                 { id: 'apikeys', label: 'API Keys & Secrets', icon: KeyRound },
                 { id: 'releases', label: 'App Releases', icon: Download },
                 { id: 'reports', label: 'Reports', icon: Flag },
@@ -1104,6 +1108,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
 
         {tab === 'exclusives' && <AdminExclusivesTab />}
         {tab === 'translate' && <AdminTranslateCodesTab />}
+        {tab === 'engines' && <AdminTranslationEnginesTab onSwitchToApiKeys={() => setTab('apikeys')} />}
         {tab === 'apikeys' && <AdminApiKeysTab />}
         {tab === 'releases' && <AdminAppReleasesTab />}
 

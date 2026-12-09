@@ -53,7 +53,7 @@ const SUPPORTED_LANGUAGES: SupportedLanguage[] = [
 interface TranslateAccessState {
   unlocked: boolean;
   codeId: string | null;
-  tier: 'pro' | 'lite_pro' | 'lite_max' | 'spitze' | 'bunny' | 'poop' | null;
+  tier: string | null;
   tierLabel: string | null;
   expiresAt: string | null;
   remainingSeconds: number;
@@ -132,7 +132,7 @@ interface TranslateJob {
   sourceLanguage: string;
   targetLanguage: SupportedLanguage;
   mode: 'bilingual' | 'only' | null;
-  engineTier: 'pro' | 'lite_pro' | 'lite_max' | 'spitze' | 'bunny' | 'poop' | null;
+  engineTier: string | null;
   engineTierLabel: string | null;
   status: 'parsed' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled';
   phase: string;

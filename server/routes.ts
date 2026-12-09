@@ -74,6 +74,7 @@ import {
   persistInviteToCloud,
   persistMessageToCloud,
   persistPinToCloud,
+  persistPlatformSettingKeyToCloudBg,
   persistPlatformSettingsToCloud,
   persistProfileToCloud,
   persistPublicKeyToCloud,
@@ -86,6 +87,7 @@ import {
   syncMissingProfilesFromCloudIfStale,
   syncProfileFromCloudByUsername,
 } from './cloudSync.ts';
+import { ADMIN_SECRET_ALLOWED_KEYS } from './adminSecrets.ts';
 import { verifyFirebaseIdToken } from './firebaseAdmin.ts';
 import {
   FALLBACK_FREE_STUN_SERVERS,
@@ -7200,16 +7202,7 @@ export function createApiRouter(): express.Router {
       return;
     }
     const keyName = key.trim();
-    const allowedKeys = new Set([
-      'GEMINI_API_KEY', 'DEEPL_API_KEY', 'GROQ_TRANSLATE_API_KEY', 'A2AGENT_API_KEY',
-      'KIRA_API_KEY', 'KIRA_API_URL', 'METERED_API_KEY', 'METERED_SECRET_KEY',
-      'METERED_APP_NAME', 'METERED_REALTIME_SECRET_KEY', 'METERED_REALTIME_SK_ID',
-      'METERED_REALTIME_SK_SECRET', 'B2_APPLICATION_KEY_ID', 'B2_APPLICATION_KEY',
-      'B2_BUCKET_ID', 'B2_BUCKET_NAME', 'GROQ_API_KEY', 'GBRAIN_URL', 'GBRAIN_TOKEN',
-      'FIREBASE_FCM_SERVICE_ACCOUNT', 'VAPID_PUBLIC_KEY', 'VAPID_PRIVATE_KEY'
-    ]);
-
-    if (!allowedKeys.has(keyName)) {
+    if (!ADMIN_SECRET_ALLOWED_KEYS.has(keyName)) {
       res.status(400).json({ error: 'Unsupported or disallowed platform key.' });
       return;
     }
@@ -7217,11 +7210,14 @@ export function createApiRouter(): express.Router {
     const valStr = typeof value === 'string' ? value.trim() : '';
     process.env[keyName] = valStr;
 
-    // Also persist into runtime platform_settings or env file representation if needed
+    // Persist into SQLite platform_settings and push to Cloud SQL
     const nowIso = new Date().toISOString();
+    const secretRowKey = `app_secret_${keyName}`;
     db.prepare(
       'INSERT INTO platform_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
-    ).run(`app_secret_${keyName}`, valStr, nowIso);
+    ).run(secretRowKey, valStr, nowIso);
+
+    persistPlatformSettingKeyToCloudBg(secretRowKey);
 
     res.json({ ok: true, key: keyName });
   });

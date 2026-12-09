@@ -16,7 +16,7 @@ import { useToast } from '../context/ToastContext.tsx';
 export interface AdminTranslateCodeItem {
   id: string;
   code: string;
-  tier: 'pro' | 'lite_pro' | 'lite_max' | 'spitze' | 'bunny' | 'poop';
+  tier: string;
   tierLabel: string;
   adminTierLabel?: string;
   durationMinutes: number;
@@ -38,29 +38,89 @@ interface EngineStatus {
   a2agentConfigured?: boolean;
   kiraConfigured?: boolean;
   b2Configured?: boolean;
+  engineModels?: {
+    pro?: string;
+    lite_pro?: string;
+    spitze?: string;
+    bunny?: string;
+    poop?: string;
+  };
 }
 
-const ADMIN_TIER_OPTIONS: {
-  id: 'pro' | 'lite_pro' | 'lite_max' | 'spitze' | 'bunny' | 'poop';
+interface CustomEngineOption {
+  id: string;
+  publicName: string;
+  adminName: string;
+  status: 'draft' | 'live' | 'disabled';
+  model: string;
+}
+
+interface TierOption {
+  id: string;
   publicName: string;
   aiNote: string;
-}[] = [
-  { id: 'pro', publicName: 'Pro', aiNote: '(Gemini Hydrogen)' },
-  { id: 'lite_pro', publicName: 'Lite Pro', aiNote: '(Gemini Flash-Lite)' },
-  { id: 'lite_max', publicName: 'Lite Max', aiNote: '(DeepL API)' },
-  { id: 'spitze', publicName: 'Spitze', aiNote: '(Groq 2nd Key)' },
-  { id: 'bunny', publicName: 'Bunny', aiNote: '(A2Agent DeepSeek)' },
-  { id: 'poop', publicName: 'Poop💩 (beta)', aiNote: '(Kira stealth-tinsel-alpha)' },
-];
+  disabled?: boolean;
+}
 
-function getAdminTierLabel(item: Pick<AdminTranslateCodeItem, 'tier' | 'tierLabel' | 'adminTierLabel'>): string {
+function getBuiltInTierOptions(engineModels?: EngineStatus['engineModels']): TierOption[] {
+  return [
+    {
+      id: 'pro',
+      publicName: 'Pro',
+      aiNote: engineModels?.pro ? `(Gemini ${engineModels.pro})` : '(Gemini Hydrogen)',
+    },
+    {
+      id: 'lite_pro',
+      publicName: 'Lite Pro',
+      aiNote: engineModels?.lite_pro ? `(Gemini ${engineModels.lite_pro})` : '(Gemini Flash-Lite)',
+    },
+    {
+      id: 'lite_max',
+      publicName: 'Lite Max',
+      aiNote: '(DeepL API)',
+    },
+    {
+      id: 'spitze',
+      publicName: 'Spitze',
+      aiNote: engineModels?.spitze ? `(Groq ${engineModels.spitze})` : '(Groq 2nd Key)',
+    },
+    {
+      id: 'bunny',
+      publicName: 'Bunny',
+      aiNote: engineModels?.bunny ? `(A2Agent ${engineModels.bunny})` : '(A2Agent DeepSeek)',
+    },
+    {
+      id: 'poop',
+      publicName: 'Poop💩 (beta)',
+      aiNote: engineModels?.poop ? `(Kira ${engineModels.poop})` : '(Kira)',
+    },
+  ];
+}
+
+function getAdminTierLabel(
+  item: Pick<AdminTranslateCodeItem, 'tier' | 'tierLabel' | 'adminTierLabel'>,
+  engineModels?: EngineStatus['engineModels'],
+  customEngines: CustomEngineOption[] = []
+): string {
   if (item.adminTierLabel) return item.adminTierLabel;
-  if (item.tier === 'poop') return 'Poop💩 (beta) (Kira stealth-tinsel-alpha)';
-  if (item.tier === 'bunny') return 'Bunny (A2Agent DeepSeek)';
-  if (item.tier === 'spitze') return 'Spitze (Groq 2nd Key)';
+  if (item.tier.startsWith('custom_')) {
+    const custom = customEngines.find((c) => c.id === item.tier);
+    return custom ? `${custom.publicName} (${custom.adminName})` : item.tierLabel || item.tier;
+  }
+  if (item.tier === 'poop') {
+    return engineModels?.poop ? `Poop💩 (beta) (Kira ${engineModels.poop})` : 'Poop💩 (beta) (Kira)';
+  }
+  if (item.tier === 'bunny') {
+    return engineModels?.bunny ? `Bunny (A2Agent ${engineModels.bunny})` : 'Bunny (A2Agent DeepSeek)';
+  }
+  if (item.tier === 'spitze') {
+    return engineModels?.spitze ? `Spitze (Groq ${engineModels.spitze})` : 'Spitze (Groq 2nd Key)';
+  }
   if (item.tier === 'lite_max') return 'Lite Max (DeepL API)';
-  if (item.tier === 'lite_pro') return 'Lite Pro (Gemini Flash-Lite)';
-  return 'Pro (Gemini Hydrogen)';
+  if (item.tier === 'lite_pro') {
+    return engineModels?.lite_pro ? `Lite Pro (Gemini ${engineModels.lite_pro})` : 'Lite Pro (Gemini Flash-Lite)';
+  }
+  return engineModels?.pro ? `Pro (Gemini ${engineModels.pro})` : 'Pro (Gemini Hydrogen)';
 }
 
 function formatCountdown(totalSec: number): string {
@@ -78,11 +138,12 @@ export function AdminTranslateCodesTab() {
   const { showToast } = useToast();
   const [codes, setCodes] = useState<AdminTranslateCodeItem[]>([]);
   const [engineStatus, setEngineStatus] = useState<EngineStatus | null>(null);
+  const [customEngines, setCustomEngines] = useState<CustomEngineOption[]>([]);
   const [loading, setLoading] = useState(true);
   const [creating, setCreating] = useState(false);
 
   // Generation form
-  const [tier, setTier] = useState<'pro' | 'lite_pro' | 'lite_max' | 'spitze' | 'bunny' | 'poop'>('pro');
+  const [tier, setTier] = useState<string>('pro');
   const [durationMinutes, setDurationMinutes] = useState<number>(10);
   const [count, setCount] = useState<number>(1);
   const [label, setLabel] = useState('');
@@ -97,12 +158,18 @@ export function AdminTranslateCodesTab() {
   const loadCodes = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await adminApiRequest<{
-        codes: AdminTranslateCodeItem[];
-        engineStatus?: EngineStatus;
-      }>('/khuljasimsim/translate/codes');
-      setCodes(res.codes);
-      if (res.engineStatus) setEngineStatus(res.engineStatus);
+      const [codesRes, enginesRes] = await Promise.all([
+        adminApiRequest<{
+          codes: AdminTranslateCodeItem[];
+          engineStatus?: EngineStatus;
+        }>('/khuljasimsim/translate/codes'),
+        adminApiRequest<{
+          customEngines?: CustomEngineOption[];
+        }>('/khuljasimsim/translate/engines').catch(() => ({ customEngines: [] })),
+      ]);
+      setCodes(codesRes.codes);
+      if (codesRes.engineStatus) setEngineStatus(codesRes.engineStatus);
+      setCustomEngines(enginesRes.customEngines || []);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to load access codes.', 'error');
     } finally {
@@ -113,6 +180,16 @@ export function AdminTranslateCodesTab() {
   useEffect(() => {
     void loadCodes();
   }, [loadCodes]);
+
+  const allTierOptions: TierOption[] = [
+    ...getBuiltInTierOptions(engineStatus?.engineModels),
+    ...customEngines.map((eng) => ({
+      id: eng.id,
+      publicName: eng.publicName,
+      aiNote: eng.status === 'live' ? `(${eng.adminName})` : `(${eng.adminName} — not live)`,
+      disabled: eng.status !== 'live',
+    })),
+  ];
 
   useEffect(() => {
     const id = window.setInterval(() => setTickNow(Date.now()), 1000);
@@ -135,10 +212,10 @@ export function AdminTranslateCodesTab() {
       });
       setCodes((prev) => [...res.codes, ...prev]);
       setLabel('');
-      const selectedOpt = ADMIN_TIER_OPTIONS.find((o) => o.id === tier);
+      const selectedOpt = allTierOptions.find((o) => o.id === tier);
       showToast(
         res.codes.length === 1
-          ? `Generated code ${res.codes[0].code} (${getAdminTierLabel(res.codes[0])})`
+          ? `Generated code ${res.codes[0].code} (${getAdminTierLabel(res.codes[0], engineStatus?.engineModels, customEngines)})`
           : `Generated ${res.codes.length} ${selectedOpt ? `${selectedOpt.publicName} ${selectedOpt.aiNote}` : tier} access codes.`,
         'success'
       );
@@ -296,21 +373,24 @@ export function AdminTranslateCodesTab() {
             Engine Tier (User Label + Admin AI Reference)
           </label>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 p-1.5 rounded-xl bg-slate-100 dark:bg-[#202C33]">
-            {ADMIN_TIER_OPTIONS.map((opt) => (
+            {allTierOptions.map((opt) => (
               <button
                 key={opt.id}
                 type="button"
-                onClick={() => setTier(opt.id)}
+                disabled={opt.disabled}
+                onClick={() => !opt.disabled && setTier(opt.id)}
                 className={`py-2 px-3 rounded-lg text-xs font-semibold transition-colors flex flex-wrap items-center justify-center gap-1.5 text-center ${
-                  tier === opt.id
-                    ? 'bg-[#00A884] text-white shadow-2xs'
-                    : 'text-slate-700 dark:text-slate-300 hover:bg-white/60 dark:hover:bg-[#111B21]/60'
+                  opt.disabled
+                    ? 'opacity-45 cursor-not-allowed text-slate-400 dark:text-slate-500'
+                    : tier === opt.id
+                      ? 'bg-[#00A884] text-white shadow-2xs'
+                      : 'text-slate-700 dark:text-slate-300 hover:bg-white/60 dark:hover:bg-[#111B21]/60'
                 }`}
               >
                 <span>{opt.publicName}</span>
                 <span
                   className={`text-[11px] font-normal ${
-                    tier === opt.id ? 'text-emerald-50' : 'text-slate-500 dark:text-slate-400'
+                    tier === opt.id && !opt.disabled ? 'text-emerald-50' : 'text-slate-500 dark:text-slate-400'
                   }`}
                 >
                   {opt.aiNote}
@@ -487,10 +567,12 @@ export function AdminTranslateCodesTab() {
                                   ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
                                   : item.tier === 'lite_max'
                                     ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
-                                    : 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                                    : item.tier.startsWith('custom_')
+                                      ? 'bg-teal-500/15 text-teal-700 dark:text-teal-300'
+                                      : 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
                         }`}
                       >
-                        {getAdminTierLabel(item)}
+                        {getAdminTierLabel(item, engineStatus?.engineModels, customEngines)}
                       </span>
 
                       <span
