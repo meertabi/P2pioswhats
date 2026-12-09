@@ -115,7 +115,7 @@ const ADMIN_TIER_LABELS: Record<EngineTier, string> = {
   lite_max: 'Lite Max (DeepL API)',
   spitze: 'Spitze (Groq 2nd Key)',
   bunny: 'Bunny (A2Agent DeepSeek)',
-  poop: 'Poop💩 (beta) (Kira stealth-tinsel-alpha)',
+  poop: 'Poop💩 (beta) (Kira)',
 };
 
 function isHttpsReq(req: Request): boolean {
