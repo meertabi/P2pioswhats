@@ -27,6 +27,109 @@ export interface MikoVoiceCallCallbacks {
 const ZERO_PCM_FRAME_640 = new Uint8Array(640);
 
 const DOWNSAMPLE_WORKLET_CODE = `
+class MikoVoiceGate {
+  constructor(o = {}) {
+    this.marginDb = o.marginDb ?? 9;          // how much louder than background the voice must be
+    this.minDb = o.minDb ?? -50;              // never open below this absolute level (dBFS)
+    this.openFrames = o.openFrames ?? 3;      // 30 ms of voice needed to open
+    this.hangFrames = o.hangFrames ?? 45;     // keep open 450 ms after the last voiced frame
+    this.prerollFrames = o.prerollFrames ?? 20; // 200 ms of audio before opening is also sent
+    this.endTurnMs = o.endTurnMs ?? 3500;     // closed this long after real speech -> endTurn
+    this.minSpeechMs = o.minSpeechMs ?? 250;  // ignore blips shorter than this
+    this.nearDb = o.nearDb ?? 10;             // voice must be within this many dB of the user's own level
+    this.strongDb = o.strongDb ?? 5;          // "clearly the user" level used for end-of-turn decisions
+    this.maxWeakMs = o.maxWeakMs ?? 1200;     // close if only weak (background-level) sound for this long
+    this.sinceStrongMs = 0; this.strongRun = 0; this.strongFrames = o.strongFrames ?? 6;
+    this.userLv = new Float32Array(400); this.ui = 0; this.uCount = 0; this.userDb = -200; // learned user voice level
+    this.hist = new Float32Array(300);        // 3 s of smoothed frame levels
+    this.hi = 0; this.histFilled = false;
+    this.floorDb = -70; this.smooth = -90;
+    this.voicedRun = 0; this.hang = 0; this.open = false;
+    this.preroll = []; this.speechMs = 0; this.closedMs = 0; this.n = 0;
+    // voice-band filter: 2nd-order high-pass 250 Hz + low-pass 3800 Hz (RBJ biquads @16 kHz)
+    this.hp = MikoVoiceGate.biquad('hp', 250); this.lp = MikoVoiceGate.biquad('lp', 3800);
+    this.zero = new Int16Array(160);
+  }
+  static biquad(kind, f0, sr = 16000, q = 0.7071) {
+    const w = 2 * Math.PI * f0 / sr, c = Math.cos(w), a = Math.sin(w) / (2 * q);
+    let b0, b1, b2;
+    if (kind === 'hp') { b0 = (1 + c) / 2; b1 = -(1 + c); b2 = (1 + c) / 2; }
+    else { b0 = (1 - c) / 2; b1 = 1 - c; b2 = (1 - c) / 2; }
+    const a0 = 1 + a;
+    return { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: -2 * c / a0, a2: (1 - a) / a0, x1: 0, x2: 0, y1: 0, y2: 0 };
+  }
+  static run(f, x) {
+    const y = f.b0 * x + f.b1 * f.x1 + f.b2 * f.x2 - f.a1 * f.y1 - f.a2 * f.y2;
+    f.x2 = f.x1; f.x1 = x; f.y2 = f.y1; f.y1 = y; return y;
+  }
+  reset() { this.open = false; this.hang = 0; this.voicedRun = 0; this.preroll = []; this.speechMs = 0; this.closedMs = 0; }
+  push(frame) {
+    const out = [];
+    const pcm = new Int16Array(160);
+    let e = 0;
+    for (let i = 0; i < 160; i++) {
+      const s = frame[i];
+      pcm[i] = Math.max(-32768, Math.min(32767, Math.round(s * 32767)));
+      const v = MikoVoiceGate.run(this.lp, MikoVoiceGate.run(this.hp, s));
+      e += v * v;
+    }
+    const db = 10 * Math.log10(e / 160 + 1e-12);
+    this.smooth = this.smooth < -80 ? db : this.smooth * 0.6 + db * 0.4;
+    // background level = 10th percentile of the last 3 s
+    if (!this.histFilled) { this.hist.fill(this.smooth); this.histFilled = true; }
+    this.hist[this.hi] = this.smooth; this.hi = (this.hi + 1) % this.hist.length;
+    if (++this.n % 10 === 0) {
+      const s = Array.from(this.hist).sort((a, b) => a - b);
+      this.floorDb = s[Math.floor(s.length * 0.1)];
+    }
+    // "near" voice: loud relative to the background AND close to the user's own learned voice level.
+    // A TV or people in the room are quieter than the user speaking into the phone, so they stay out.
+    const voiced = db > this.floorDb + this.marginDb && db > this.minDb && db > this.userDb - this.nearDb;
+    // learn the user's level only from frames that already sound like the user (strong), so a TV
+    // that keeps leaking through can never drag the learned level down to its own loudness
+    if (voiced && (this.uCount < 30 || db > this.userDb - this.strongDb)) {
+      this.userLv[this.ui] = db; this.ui = (this.ui + 1) % this.userLv.length;
+      if (this.uCount < this.userLv.length) this.uCount++;
+      if (this.n % 10 === 0 && this.uCount >= 30) {
+        const u = Array.from(this.userLv.subarray(0, this.uCount)).sort((a, b) => a - b);
+        this.userDb = u[Math.floor(u.length * 0.8)];
+      }
+    }
+    this.voicedRun = voiced ? this.voicedRun + 1 : 0;
+
+    // strong = the user's own voice: near the learned user level for 60 ms in a row
+    // (single loud TV syllables do not count)
+    this.strongRun = voiced && (this.uCount < 30 || db > this.userDb - this.strongDb) ? this.strongRun + 1 : 0;
+    const strong = this.strongRun >= this.strongFrames;
+    if (strong) { this.speechMs += 10; this.sinceStrongMs = 0; } else this.sinceStrongMs += 10;
+    // End of turn: the user's own (strong) voice has been gone for endTurnMs. This works even when
+    // background sound keeps the gate half-open, which is exactly when Deepgram never ends the turn.
+    if (this.speechMs >= this.minSpeechMs && this.sinceStrongMs >= this.endTurnMs) {
+      out.push({ type: 'endTurn' }); this.speechMs = 0;
+    }
+    if (!this.open) {
+      this.preroll.push(pcm);
+      if (this.preroll.length > this.prerollFrames) this.preroll.shift();
+      // Hysteresis: to OPEN, the sound must be the user's own strong voice (once their level is known);
+      // to STAY open, "near" voice is enough. A TV rarely produces 60 ms at the user's loudness.
+      if (this.uCount >= 30 ? strong : this.voicedRun >= this.openFrames) {
+        this.open = true; this.hang = this.hangFrames; this.closedMs = 0;
+        for (const p of this.preroll) out.push({ type: 'audio', pcm: p }); // send the word onset too
+        this.preroll = [];
+        return out;
+      }
+      out.push({ type: 'audio', pcm: this.zero });
+      this.closedMs += 10;
+      return out;
+    }
+    // open
+    this.hang = voiced ? this.hangFrames : this.hang - 1;
+    out.push({ type: 'audio', pcm });
+    if (this.hang <= 0 || (this.uCount >= 30 && this.sinceStrongMs >= this.maxWeakMs)) { this.open = false; this.closedMs = 0; this.preroll = []; }
+    return out;
+  }
+}
+
 class MikoPcm16CaptureProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
@@ -37,6 +140,35 @@ class MikoPcm16CaptureProcessor extends AudioWorkletProcessor {
     this.frameBuffer = new ArrayBuffer(640);
     this.frameView = new DataView(this.frameBuffer);
     this.framePos = 0;
+    // background-noise gate (Miko must not keep listening to TV / people / fans forever)
+    this.gate = new MikoVoiceGate();
+    this.half = new Float32Array(160);
+    this.outBuf = new Int16Array(320);
+    this.outPos = 0;
+  }
+
+  emitPcm(pcm) {
+    for (let i = 0; i < pcm.length; i++) {
+      this.outBuf[this.outPos++] = pcm[i];
+      if (this.outPos === 320) {
+        const buf = this.outBuf.buffer;
+        this.port.postMessage(buf, [buf]);
+        this.outBuf = new Int16Array(320);
+        this.outPos = 0;
+      }
+    }
+  }
+
+  gateFrame(frameBuffer) {
+    const s = new Int16Array(frameBuffer);
+    for (let h = 0; h < 2; h++) {
+      for (let i = 0; i < 160; i++) this.half[i] = s[h * 160 + i] / 32768;
+      const actions = this.gate.push(this.half);
+      for (const a of actions) {
+        if (a.type === 'audio') this.emitPcm(a.pcm);
+        else if (a.type === 'endTurn') this.port.postMessage({ type: 'endTurn' });
+      }
+    }
   }
 
   process(inputs) {
@@ -66,9 +198,7 @@ class MikoPcm16CaptureProcessor extends AudioWorkletProcessor {
       this.framePos++;
 
       if (this.framePos === 320) {
-        const readyBuf = this.frameBuffer;
-        this.port.postMessage(readyBuf, [readyBuf]);
-        this.frameBuffer = new ArrayBuffer(640);
+        this.gateFrame(this.frameBuffer);
         this.frameView = new DataView(this.frameBuffer);
         this.framePos = 0;
       }
@@ -99,7 +229,7 @@ export async function startMikoVoiceCallSession(params: {
 }): Promise<MikoVoiceCallController> {
   const { token, callbacks } = params;
 
-  let pitchEn = params.initialPitchEn || 1.12;
+  let pitchEn = params.initialPitchEn || 1.06;
   let pitchOther = params.initialPitchOther || 1.06;
   let currentLang = 'en';
   let isMuted = false;
@@ -282,12 +412,15 @@ export async function startMikoVoiceCallSession(params: {
     silentGain = micCtx.createGain();
     silentGain.gain.value = 0;
 
-    workletNode.port.onmessage = (evt: MessageEvent<ArrayBuffer>) => {
+    workletNode.port.onmessage = (evt: MessageEvent<ArrayBuffer | { type?: string }>) => {
       if (cleanedUp || !isReady || !ws || ws.readyState !== WebSocket.OPEN) return;
-      if (isMuted) {
-        ws.send(ZERO_PCM_FRAME_640);
-      } else {
-        ws.send(evt.data);
+      const data = evt.data;
+      if (data instanceof ArrayBuffer) {
+        ws.send(isMuted ? ZERO_PCM_FRAME_640 : data);
+        return;
+      }
+      if (data && data.type === 'endTurn' && !isMuted) {
+        ws.send(JSON.stringify({ type: 'endTurn' }));
       }
     };
 

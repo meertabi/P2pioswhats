@@ -170,7 +170,7 @@ export function getPlatformConfig(): PlatformSettingsState {
     mikoVoiceDailyMinutes: parseNum(map.get('miko_voice_daily_minutes'), 10, 0, 600),
     mikoVoiceMaxCallMinutes: parseNum(map.get('miko_voice_max_call_minutes'), 10, 1, 60),
     mikoVoiceSilenceSeconds: parseNum(map.get('miko_voice_silence_seconds'), 30, 10, 120),
-    mikoVoicePitchEn: parseFloatClamped(map.get('miko_voice_pitch_en'), 1.12, 1.0, 1.25),
+    mikoVoicePitchEn: parseFloatClamped(map.get('miko_voice_pitch_en'), 1.06, 1.0, 1.25),
     mikoVoicePitchOther: parseFloatClamped(map.get('miko_voice_pitch_other'), 1.06, 1.0, 1.25),
     voiceCallsEnabled: parseBool(map.get('voice_calls_enabled'), true),
     turnRelayEnabled: parseBool(map.get('turn_relay_enabled'), true),

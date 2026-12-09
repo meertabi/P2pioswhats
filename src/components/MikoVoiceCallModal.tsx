@@ -115,7 +115,7 @@ export function MikoVoiceCallModal({
     try {
       const controller = await startMikoVoiceCallSession({
         token,
-        initialPitchEn: callStatus?.pitchEn ?? 1.12,
+        initialPitchEn: callStatus?.pitchEn ?? 1.06,
         initialPitchOther: callStatus?.pitchOther ?? 1.06,
         callbacks: {
           onReady: ({ remainingSeconds }) => {

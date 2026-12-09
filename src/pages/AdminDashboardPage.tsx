@@ -164,7 +164,7 @@ const DEFAULT_SETTINGS_FORM: AdminPlatformSettings = {
   mikoVoiceDailyMinutes: 10,
   mikoVoiceMaxCallMinutes: 10,
   mikoVoiceSilenceSeconds: 30,
-  mikoVoicePitchEn: 1.12,
+  mikoVoicePitchEn: 1.06,
   mikoVoicePitchOther: 1.06,
   voiceCallsEnabled: true,
   turnRelayEnabled: true,
@@ -418,6 +418,8 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
   const [savingSettings, setSavingSettings] = useState(false);
   const [togglingPremiumId, setTogglingPremiumId] = useState<string | null>(null);
   const [updatingBadgeId, setUpdatingBadgeId] = useState<string | null>(null);
+  const [updatingMikoQuotaId, setUpdatingMikoQuotaId] = useState<string | null>(null);
+  const [customMikoQuotaInput, setCustomMikoQuotaInput] = useState<string>('');
   const [userSegment, setUserSegment] = useState<
     'all' | 'active' | 'premium' | 'green' | 'gold' | 'trusted' | 'restricted'
   >('all');
@@ -650,6 +652,43 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
       showToast(err instanceof Error ? err.message : 'Failed to update verification tick.', 'error');
     } finally {
       setUpdatingBadgeId(null);
+    }
+  };
+
+  const handleUpdateUserMikoQuota = async (
+    userId: string,
+    username: string,
+    dailyMinutes: number | null
+  ) => {
+    setUpdatingMikoQuotaId(userId);
+    try {
+      const res = await adminApiRequest<{ ok: boolean; mikoDailyQuotaMinutes: number | null }>(
+        `/khuljasimsim/users/${userId}/miko-quota`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ dailyMinutes }),
+        }
+      );
+      const nextQuota = res.mikoDailyQuotaMinutes ?? null;
+      setUsers((prev) =>
+        prev.map((u) => (u.id === userId ? { ...u, mikoDailyQuotaMinutes: nextQuota } : u))
+      );
+      setSelectedUser((prev) =>
+        prev && prev.id === userId ? { ...prev, mikoDailyQuotaMinutes: nextQuota } : prev
+      );
+      setCustomMikoQuotaInput(nextQuota === null ? '' : String(nextQuota));
+      showToast(
+        nextQuota === null
+          ? `Reset @${username} Miko call quota to global default.`
+          : nextQuota === 0
+            ? `Set @${username} Miko call quota to Unlimited.`
+            : `Set @${username} Miko call quota to ${nextQuota} min/day.`,
+        'success'
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to update Miko call quota.', 'error');
+    } finally {
+      setUpdatingMikoQuotaId(null);
     }
   };
 
@@ -1381,6 +1420,115 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
               ))}
             </div>
 
+            {selectedUser && (
+              <div className="p-5 rounded-2xl bg-white dark:bg-[#111B21] border border-[#00A884]/40 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-sm font-semibold">
+                    Account Profile: {selectedUser.displayName} (@{selectedUser.username})
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedUser(null)}
+                    className="text-xs text-slate-400 hover:text-slate-700"
+                  >
+                    Close
+                  </button>
+                </div>
+                <p className="text-xs text-slate-600 dark:text-slate-300">Bio: {selectedUser.bio}</p>
+                <p className="text-xs font-mono text-slate-500">
+                  ID: {selectedUser.userCode} · Storage: {formatFileSize(selectedUser.usedStorageBytes ?? 0)} ({selectedUser.fileCount ?? 0} files) · Joined:{' '}
+                  {new Date(selectedUser.createdAt).toLocaleString()}
+                </p>
+                <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+                  <div className="space-y-0.5">
+                    <p className="text-xs font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                      <PhoneCall className="w-3.5 h-3.5 text-[#00A884]" />
+                      Miko Voice Call Daily Quota
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Current:{' '}
+                      {selectedUser.mikoDailyQuotaMinutes === null || selectedUser.mikoDailyQuotaMinutes === undefined
+                        ? `Global default (${settingsForm.mikoVoiceDailyMinutes === 0 ? 'Unlimited' : `${settingsForm.mikoVoiceDailyMinutes} min/day`})`
+                        : selectedUser.mikoDailyQuotaMinutes === 0
+                          ? 'Custom: Unlimited'
+                          : `Custom: ${selectedUser.mikoDailyQuotaMinutes} min/day`}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={updatingMikoQuotaId === selectedUser.id}
+                      onClick={() => handleUpdateUserMikoQuota(selectedUser.id, selectedUser.username, null)}
+                      className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
+                    >
+                      Default ({settingsForm.mikoVoiceDailyMinutes === 0 ? '∞' : `${settingsForm.mikoVoiceDailyMinutes}m`})
+                    </button>
+                    {[20, 30, 60].map((mins) => (
+                      <button
+                        key={mins}
+                        type="button"
+                        disabled={updatingMikoQuotaId === selectedUser.id}
+                        onClick={() => handleUpdateUserMikoQuota(selectedUser.id, selectedUser.username, mins)}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border disabled:opacity-50 ${
+                          selectedUser.mikoDailyQuotaMinutes === mins
+                            ? 'bg-[#00A884] border-[#00A884] text-white'
+                            : 'border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        {mins}m
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      disabled={updatingMikoQuotaId === selectedUser.id}
+                      onClick={() => handleUpdateUserMikoQuota(selectedUser.id, selectedUser.username, 0)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border disabled:opacity-50 ${
+                        selectedUser.mikoDailyQuotaMinutes === 0
+                          ? 'bg-[#00A884] border-[#00A884] text-white'
+                          : 'border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      Unlimited
+                    </button>
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        const trimmed = customMikoQuotaInput.trim();
+                        if (!trimmed) {
+                          void handleUpdateUserMikoQuota(selectedUser.id, selectedUser.username, null);
+                          return;
+                        }
+                        const n = Number(trimmed);
+                        if (!Number.isFinite(n) || n < 0 || n > 600) {
+                          showToast('Enter a quota between 0 (unlimited) and 600 minutes.', 'error');
+                          return;
+                        }
+                        void handleUpdateUserMikoQuota(selectedUser.id, selectedUser.username, Math.floor(n));
+                      }}
+                      className="inline-flex items-center gap-1"
+                    >
+                      <input
+                        type="number"
+                        min={0}
+                        max={600}
+                        placeholder="0–600"
+                        value={customMikoQuotaInput}
+                        onChange={(e) => setCustomMikoQuotaInput(e.target.value)}
+                        className="w-20 px-2 py-1 rounded-lg bg-slate-50 dark:bg-[#202C33] border border-slate-200 dark:border-slate-700 text-xs font-mono"
+                      />
+                      <button
+                        type="submit"
+                        disabled={updatingMikoQuotaId === selectedUser.id}
+                        className="px-2.5 py-1 rounded-lg bg-[#00A884] text-white text-[11px] font-semibold hover:bg-[#008f70] disabled:opacity-50"
+                      >
+                        Apply
+                      </button>
+                    </form>
+                  </div>
+                </div>
+              </div>
+            )}
+
             <div className="rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-slate-800 overflow-x-auto">
               <table className="w-full text-left text-xs">
                 <thead className="border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400">
@@ -1389,6 +1537,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                     <th className="py-3 px-4 font-semibold">User ID</th>
                     <th className="py-3 px-4 font-semibold">Verification Tick</th>
                     <th className="py-3 px-4 font-semibold">Premium Features</th>
+                    <th className="py-3 px-4 font-semibold">Miko Quota</th>
                     <th className="py-3 px-4 font-semibold text-right">Storage</th>
                     <th className="py-3 px-4 font-semibold">Status</th>
                     <th className="py-3 px-4 font-semibold text-right">Msgs</th>
@@ -1398,7 +1547,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                   {visibleUsers.length === 0 ? (
                     <tr>
-                      <td colSpan={8} className="py-8 px-4 text-center text-slate-500">
+                      <td colSpan={9} className="py-8 px-4 text-center text-slate-500">
                         No users match the selected filter.
                       </td>
                     </tr>
@@ -1481,6 +1630,30 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                               )}
                             </div>
                           </td>
+                          <td className="py-3 px-4">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedUser(u);
+                                setCustomMikoQuotaInput(
+                                  u.mikoDailyQuotaMinutes === null || u.mikoDailyQuotaMinutes === undefined
+                                    ? ''
+                                    : String(u.mikoDailyQuotaMinutes)
+                                );
+                              }}
+                              className={`px-2 py-1 rounded-lg border text-[11px] font-mono font-semibold whitespace-nowrap transition-colors ${
+                                u.mikoDailyQuotaMinutes !== null && u.mikoDailyQuotaMinutes !== undefined
+                                  ? 'border-[#00A884]/50 bg-[#00A884]/10 text-[#008069] dark:text-[#00A884]'
+                                  : 'border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800'
+                              }`}
+                            >
+                              {u.mikoDailyQuotaMinutes === null || u.mikoDailyQuotaMinutes === undefined
+                                ? `Default (${settingsForm.mikoVoiceDailyMinutes === 0 ? '∞' : `${settingsForm.mikoVoiceDailyMinutes}m`})`
+                                : u.mikoDailyQuotaMinutes === 0
+                                  ? 'Unlimited'
+                                  : `${u.mikoDailyQuotaMinutes}m / day`}
+                            </button>
+                          </td>
                           <td className="py-3 px-4 text-right font-mono tabular-nums whitespace-nowrap">
                             {formatFileSize(u.usedStorageBytes ?? 0)}
                           </td>
@@ -1504,7 +1677,14 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                             <div className="inline-flex items-center gap-1.5">
                               <button
                                 type="button"
-                                onClick={() => setSelectedUser(u)}
+                                onClick={() => {
+                                  setSelectedUser(u);
+                                  setCustomMikoQuotaInput(
+                                    u.mikoDailyQuotaMinutes === null || u.mikoDailyQuotaMinutes === undefined
+                                      ? ''
+                                      : String(u.mikoDailyQuotaMinutes)
+                                  );
+                                }}
                                 className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
                               >
                                 Inspect
@@ -1549,27 +1729,6 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
               </table>
             </div>
 
-            {selectedUser && (
-              <div className="p-5 rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-slate-800 space-y-2">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-semibold">
-                    Account Profile: {selectedUser.displayName} (@{selectedUser.username})
-                  </h3>
-                  <button
-                    type="button"
-                    onClick={() => setSelectedUser(null)}
-                    className="text-xs text-slate-400 hover:text-slate-700"
-                  >
-                    Close
-                  </button>
-                </div>
-                <p className="text-xs text-slate-600 dark:text-slate-300">Bio: {selectedUser.bio}</p>
-                <p className="text-xs font-mono text-slate-500">
-                  ID: {selectedUser.userCode} · Storage: {formatFileSize(selectedUser.usedStorageBytes ?? 0)} ({selectedUser.fileCount ?? 0} files) · Joined:{' '}
-                  {new Date(selectedUser.createdAt).toLocaleString()}
-                </p>
-              </div>
-            )}
           </div>
         )}
 
@@ -3066,7 +3225,7 @@ export function AdminDashboardPage({ onNavigate }: AdminDashboardPageProps) {
                       Voice cuteness (pitch) · English
                     </span>
                     <span className="font-mono font-bold text-[#00A884]">
-                      {Number(settingsForm.mikoVoicePitchEn ?? 1.12).toFixed(2)}x
+                      {Number(settingsForm.mikoVoicePitchEn ?? 1.06).toFixed(2)}x
                     </span>
                   </div>
                   <input

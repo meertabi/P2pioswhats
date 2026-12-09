@@ -399,6 +399,7 @@ export interface AdminUserItem {
   usedStorageBytes?: number;
   fileCount?: number;
   quotaReached?: boolean;
+  mikoDailyQuotaMinutes?: number | null;
 }
 
 export interface StorageErrorEntry {

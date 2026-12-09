@@ -164,7 +164,12 @@ import {
   streamAppReleaseDownload,
 } from './appReleases.ts';
 import { setLengthIfSmall, streamFileWithoutLargeLength } from './httpLimits.ts';
-import { getMikoVoiceAdminStats, getMikoVoiceUserStatus } from './mikoVoice.ts';
+import {
+  getAllUserMikoQuotaOverrides,
+  getMikoVoiceAdminStats,
+  getMikoVoiceUserStatus,
+  setUserMikoDailyQuotaOverride,
+} from './mikoVoice.ts';
 
 
 const uploadAvatarMemory = multer({
@@ -6270,6 +6275,7 @@ export function createApiRouter(): express.Router {
       file_count: number;
     }[];
 
+    const userMikoQuotas = getAllUserMikoQuotaOverrides();
     res.json({
       users: rows.map((u) => {
         const isPremium = Boolean(u.is_premium);
@@ -6299,6 +6305,7 @@ export function createApiRouter(): express.Router {
           usedStorageBytes: usedBytes,
           fileCount: Number(u.file_count || 0),
           quotaReached: !effectivePremium && usedBytes >= freeQuotaBytes,
+          mikoDailyQuotaMinutes: userMikoQuotas.has(u.id) ? userMikoQuotas.get(u.id)! : null,
         };
       }),
     });
@@ -6406,6 +6413,33 @@ export function createApiRouter(): express.Router {
     }
 
     res.json({ ok: true, verificationBadge: badge });
+  });
+
+  router.patch('/khuljasimsim/users/:userId/miko-quota', requireAdmin, (req: AuthedRequest, res) => {
+    const targetId = req.params.userId;
+    const body = req.body as { dailyMinutes?: unknown };
+    const raw = body?.dailyMinutes;
+
+    const userRow = db
+      .prepare('SELECT id, username FROM profiles WHERE id = ?')
+      .get(targetId) as { id: string; username: string } | undefined;
+    if (!userRow) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+
+    let parsedMinutes: number | null;
+    if (raw === null || raw === '') {
+      parsedMinutes = null;
+    } else if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 && raw <= 600) {
+      parsedMinutes = Math.floor(raw);
+    } else {
+      res.status(400).json({ error: 'dailyMinutes must be null (default) or a number from 0 to 600.' });
+      return;
+    }
+
+    const saved = setUserMikoDailyQuotaOverride(targetId, parsedMinutes);
+    res.json({ ok: true, mikoDailyQuotaMinutes: saved });
   });
 
   router.get('/khuljasimsim/storage', requireAdmin, (_req: AuthedRequest, res) => {

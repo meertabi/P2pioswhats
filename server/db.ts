@@ -462,7 +462,7 @@ const defaultSettings: [string, string][] = [
   ['miko_voice_daily_minutes', '10'],
   ['miko_voice_max_call_minutes', '10'],
   ['miko_voice_silence_seconds', '30'],
-  ['miko_voice_pitch_en', '1.12'],
+  ['miko_voice_pitch_en', '1.06'],
   ['miko_voice_pitch_other', '1.06'],
   ['free_storage_quota_mb', '900'],
   ['free_max_file_size_mb', '10'],

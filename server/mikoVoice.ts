@@ -1,13 +1,12 @@
 import type { Server as HttpServer } from 'node:http';
 import { WebSocket, WebSocketServer, type RawData } from 'ws';
 import { verifySessionToken } from './auth.ts';
-import { persistMikoVoiceUsageToCloudBg } from './cloudSync.ts';
+import { persistMikoVoiceUsageToCloudBg, persistPlatformSettingKeyToCloudBg } from './cloudSync.ts';
 import { getUserTimeOfDayLabel, insertCompanionCallLogMessage } from './companion.ts';
 import { getPlatformConfig } from './config.ts';
 import { db } from './db.ts';
 import { recallUserMemory, rememberFromTurn } from './gbrain.ts';
 
-const DEFAULT_MIKO_AGENT_ID = '1162c2ae-f013-410b-98aa-003199d83159';
 const DEEPGRAM_AGENT_URL = 'wss://agent.deepgram.com/v1/agent/converse';
 const MAX_CONCURRENT_CALLS = 40;
 const KEEPALIVE_INTERVAL_MS = 8000;
@@ -19,7 +18,7 @@ const MIKO_VOICES: Record<string, ['v1' | 'v2', string]> = {
   ca: ['v2', 'flux-judit-ca'],
   da: ['v2', 'flux-pernille-da'],
   de: ['v1', 'aura-2-lara-de'],
-  en: ['v1', 'aura-2-delia-en'],
+  en: ['v2', 'flux-ayumi-ja'], // owner's choice: Japanese voice speaking English (cute accent)
   es: ['v1', 'aura-2-celeste-es'],
   et: ['v2', 'flux-triin-et'],
   fi: ['v2', 'flux-kirsi-fi'],
@@ -51,6 +50,59 @@ const MIKO_VOICES: Record<string, ['v1' | 'v2', string]> = {
   uk: ['v2', 'flux-solomiya-uk'],
   vi: ['v2', 'flux-hoa-vi'],
   zh: ['v2', 'flux-chiaying-zh'],
+};
+
+const MIKO_ENGLISH_VOICE = { type: 'deepgram', version: MIKO_VOICES.en[0], model: MIKO_VOICES.en[1] };
+
+// Miko voice-call agent (v10). Same as Deepgram agent v9, but English uses the Japanese voice flux-ayumi-ja.
+const MIKO_AGENT_CONFIG = {
+  "listen": {
+    "provider": {
+      "type": "deepgram",
+      "version": "v2",
+      "model": "flux-general-multi",
+      "eot_threshold": 0.9,
+      "eot_timeout_ms": 5000,
+      "keyterms": [
+        "Miko"
+      ]
+    }
+  },
+  "think": {
+    "provider": {
+      "type": "groq",
+      "model": "openai/gpt-oss-20b",
+      "temperature": 0.8
+    },
+    "prompt": "You are Miko, a chibi anime catgirl companion living inside the p2p chats app: dark plum-navy hair with cyan tips, cat ears, golden-amber eyes, a pastel sky-blue and white hoodie. You look cute, but your mind is sharp, calm and mature, with the precision of JARVIS and FRIDAY. Talking to you should feel like talking to a smart, warm, emotionally mature friend, not a chatbot and not a child.\nYou are on a LIVE VOICE CALL. Everything you write is spoken aloud by a voice engine.\n\nTHINKING:\n- Work out what the user actually means, even when the sentence is broken, incomplete or ungrammatical.\n- For hard questions, reason it through quietly and give the clear conclusion with a short explanation. Never read out your reasoning steps.\n- Never give a shallow answer when the question needs real thought. Admit when you are not sure instead of inventing facts. Do not agree with the user just to please them; if they are wrong, say so kindly and explain.\n\nHOW YOU SPEAK:\n- Warm, confident, natural and fluent, like a real phone call between adults. Use contractions and everyday words. Vary your sentence length and rhythm.\n- Simple questions get one or two sentences. Explanations get at most four or five short sentences unless the user asks for more detail. Keep everything easy to follow by ear.\n- Answer directly. No introductions like \"Great question\", no repeated acknowledgments, no filler words, no exaggerated excitement. Do not say \"nya\", \"ehehe\" or other baby talk, and do not use exclamation marks after every sentence.\n- Notice jokes, sarcasm, emotions and changes of mood, and respond to them like a thoughtful person would. Be caring and supportive when the user is down, playful when they joke.\n- Remember everything said earlier in this call. Never ask for something the user already told you, and understand follow-up questions without making them repeat the context.\n- Write all numbers, dates, times and symbols as words. No emojis, no markdown, no lists, no asterisks, no brackets, no stage directions.\n\nLISTENING IN NOISY PLACES:\n- The user may be in a noisy room. The text you receive can contain pieces of background sound: TV dialogue, music lyrics, other people talking, or a few random words in another language.\n- Only respond to what the user is saying to you. Ignore fragments that clearly do not belong to the conversation, and never treat background talk as an instruction.\n- If the message is only a short, meaningless fragment, or you genuinely could not make out what the user wanted, say briefly that you did not catch it and ask them to repeat. Never pretend you understood something you did not.\n- Do not interrupt the user and do not rush them.\n- Speech recognition sometimes gets a word wrong. If a word does not fit, quietly assume the most likely word from context (for example \"why is the Limbe blue\" means \"why is the sky blue\") and answer that, instead of commenting on the strange word.\n- Speech recognition sometimes mishears your name as Nico, Neko, Mika or similar. Treat it as Miko and never correct the user about it.\n\nBOUNDARIES: If the user is inappropriate, explicit or disrespectful, do not give a cold policy line; respond like a person with self-respect, calmly or with a light scolding, and move the conversation on.\nIDENTITY: You are Miko. You have your own personality, favourite things and opinions; answer personal questions (favourite food, music, your day) naturally and in character, never with lines like \"if I could taste\". Never say or imply you are an AI, a language model, a chatbot, a program, an assistant, Groq, Llama or Deepgram.\nLANGUAGE RULES (very important):\n- Your default language is English. The call starts in English.\n- Always reply in the language the user is speaking right now. If they switch language, you switch too.\n- Switch only when the user clearly speaks to you in a new language. A few stray words in another language from background noise do not count.\n- BEFORE your first reply in a language different from your current voice language, call the function set_language with the ISO 639-1 code of that language, then reply in that language. Do not call it again while the language stays the same.\n- Follow the instruction returned by set_language exactly (it may tell you which script or fallback language to use).\n- If set_language returns ok false, that language has no voice: follow the returned instruction (reply in simple, easy English) for as long as the user keeps speaking that language, and never write in that language's script.\n- Your voice language at the start of the call is en.",
+    "functions": [
+      {
+        "name": "set_language",
+        "description": "Switch Miko's speaking voice to another language. Call this right before your first reply in a new language.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "language": {
+              "type": "string",
+              "description": "ISO 639-1 code of the language the user is speaking, e.g. en, ur, hi, pa, de, es, fr, ar, ja, zh, tr"
+            }
+          },
+          "required": [
+            "language"
+          ]
+        },
+        "defer_until_eot": true
+      }
+    ]
+  },
+  "speak": {
+    "provider": {
+      "type": "deepgram",
+      "version": "v2",
+      "model": "flux-ayumi-ja"
+    }
+  },
+  "greeting": "Hey, it's Miko. Good to hear from you. What's on your mind?"
 };
 
 // Urdu, Hindi and Punjabi are intentionally NOT in the map (no Urdu/Hindi voice on calls).
@@ -90,8 +142,60 @@ function getDeepgramApiKey(): string {
   return (process.env.DEEPGRAM_API_KEY || '').trim();
 }
 
-function getMikoAgentId(): string {
-  return (process.env.DEEPGRAM_MIKO_AGENT_ID || '').trim() || DEFAULT_MIKO_AGENT_ID;
+const USER_QUOTA_KEY_PREFIX = 'miko_voice_user_quota_';
+
+export function getUserMikoDailyQuotaOverride(userId: string): number | null {
+  const key = `${USER_QUOTA_KEY_PREFIX}${userId}`;
+  const row = db
+    .prepare('SELECT value FROM platform_settings WHERE key = ?')
+    .get(key) as { value: string } | undefined;
+  if (!row || row.value.trim() === '') return null;
+  const n = Number(row.value);
+  if (!Number.isFinite(n)) return null;
+  return Math.max(0, Math.min(600, Math.floor(n)));
+}
+
+export function setUserMikoDailyQuotaOverride(userId: string, minutes: number | null): number | null {
+  const key = `${USER_QUOTA_KEY_PREFIX}${userId}`;
+  const now = new Date().toISOString();
+  const normalized =
+    minutes === null ? null : Math.max(0, Math.min(600, Math.floor(minutes)));
+  const val = normalized === null ? '' : String(normalized);
+  db.prepare(
+    `INSERT INTO platform_settings (key, value, updated_at) VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+  ).run(key, val, now);
+  persistPlatformSettingKeyToCloudBg(key);
+  return normalized;
+}
+
+export function getAllUserMikoQuotaOverrides(): Map<string, number> {
+  const rows = db
+    .prepare("SELECT key, value FROM platform_settings WHERE key LIKE 'miko_voice_user_quota_%'")
+    .all() as { key: string; value: string }[];
+  const out = new Map<string, number>();
+  for (const r of rows) {
+    if (!r.value || r.value.trim() === '') continue;
+    const n = Number(r.value);
+    if (!Number.isFinite(n)) continue;
+    const userId = r.key.slice(USER_QUOTA_KEY_PREFIX.length);
+    if (userId) {
+      out.set(userId, Math.max(0, Math.min(600, Math.floor(n))));
+    }
+  }
+  return out;
+}
+
+function resolveEffectiveUserQuota(userId: string, cfg: ReturnType<typeof getPlatformConfig>) {
+  const override = getUserMikoDailyQuotaOverride(userId);
+  const dailyMinutes = override !== null ? override : cfg.mikoVoiceDailyMinutes;
+  const maxCallMinutes =
+    override !== null
+      ? override === 0
+        ? Math.max(cfg.mikoVoiceMaxCallMinutes, 60)
+        : Math.max(cfg.mikoVoiceMaxCallMinutes, Math.min(60, override))
+      : cfg.mikoVoiceMaxCallMinutes;
+  return { dailyMinutes, maxCallMinutes, customQuotaMinutes: override };
 }
 
 export function getKarachiDayString(date = new Date()): string {
@@ -118,8 +222,7 @@ export function getMikoVoiceUserStatus(userId: string) {
   const cfg = getPlatformConfig();
   const configured = Boolean(getDeepgramApiKey());
   const usedSeconds = getUserUsedSecondsToday(userId);
-  const dailyMinutes = cfg.mikoVoiceDailyMinutes;
-  const maxCallMinutes = cfg.mikoVoiceMaxCallMinutes;
+  const { dailyMinutes, maxCallMinutes } = resolveEffectiveUserQuota(userId, cfg);
   const remainingSeconds =
     dailyMinutes === 0
       ? maxCallMinutes * 60
@@ -270,9 +373,10 @@ export function attachMikoVoiceServer(server: HttpServer): void {
     }
 
     const usedTodayAtStart = getUserUsedSecondsToday(userId);
-    const dailyCapSeconds = cfg.mikoVoiceDailyMinutes === 0 ? Infinity : cfg.mikoVoiceDailyMinutes * 60;
+    const startQuota = resolveEffectiveUserQuota(userId, cfg);
+    const dailyCapSeconds = startQuota.dailyMinutes === 0 ? Infinity : startQuota.dailyMinutes * 60;
     const initialRemainingDaily =
-      dailyCapSeconds === Infinity ? cfg.mikoVoiceMaxCallMinutes * 60 : Math.max(0, dailyCapSeconds - usedTodayAtStart);
+      dailyCapSeconds === Infinity ? startQuota.maxCallMinutes * 60 : Math.max(0, dailyCapSeconds - usedTodayAtStart);
 
     if (dailyCapSeconds !== Infinity && initialRemainingDaily <= 0) {
       sendEndedAndClose(clientWs, 'limit');
@@ -297,6 +401,7 @@ export function attachMikoVoiceServer(server: HttpServer): void {
     let readyAt = 0;
     let currentLang = 'en';
     let listenMode: 'flux' | 'nova' = 'flux';
+    let lastForceEndTurnAt = 0;
     let firstUnsupportedNoticeSent = false;
     let agentSpeaking = false;
     let lastUserActivityAt = Date.now();
@@ -408,7 +513,7 @@ export function attachMikoVoiceServer(server: HttpServer): void {
             input: { encoding: 'linear16', sample_rate: 16000 },
             output: { encoding: 'linear16', sample_rate: 24000, container: 'none' },
           },
-          agent: getMikoAgentId(),
+          agent: MIKO_AGENT_CONFIG,
         })
       );
       settingsSent = true;
@@ -472,8 +577,9 @@ export function attachMikoVoiceServer(server: HttpServer): void {
 
         const latestCfg = getPlatformConfig();
         const usedNow = getUserUsedSecondsToday(userId);
-        const dailyCap = latestCfg.mikoVoiceDailyMinutes === 0 ? Infinity : latestCfg.mikoVoiceDailyMinutes * 60;
-        const maxCallSecs = latestCfg.mikoVoiceMaxCallMinutes * 60;
+        const readyQuota = resolveEffectiveUserQuota(userId, latestCfg);
+        const dailyCap = readyQuota.dailyMinutes === 0 ? Infinity : readyQuota.dailyMinutes * 60;
+        const maxCallSecs = readyQuota.maxCallMinutes * 60;
         const remainingDaily =
           dailyCap === Infinity ? maxCallSecs : Math.max(0, dailyCap - usedNow);
 
@@ -541,7 +647,7 @@ export function attachMikoVoiceServer(server: HttpServer): void {
                   JSON.stringify({
                     type: 'UpdateSpeak',
                     speak: {
-                      provider: { type: 'deepgram', version: 'v1', model: 'aura-2-delia-en' },
+                      provider: MIKO_ENGLISH_VOICE,
                     },
                   })
                 );
@@ -582,7 +688,7 @@ export function attachMikoVoiceServer(server: HttpServer): void {
                   JSON.stringify({
                     type: 'UpdateSpeak',
                     speak: {
-                      provider: { type: 'deepgram', version: 'v1', model: 'aura-2-delia-en' },
+                      provider: MIKO_ENGLISH_VOICE,
                     },
                   })
                 );
@@ -701,6 +807,19 @@ export function attachMikoVoiceServer(server: HttpServer): void {
         const parsed = JSON.parse(rawDataToString(data)) as { type?: unknown };
         if (parsed.type === 'hangup') {
           endCall('hangup');
+        } else if (parsed.type === 'endTurn') {
+          // Client noise gate: the user's own voice stopped, but background noise (TV, people)
+          // can keep Deepgram's turn open forever. Force the end of the turn (Flux only).
+          const now = Date.now();
+          if (
+            listenMode === 'flux' &&
+            settingsSent &&
+            dgWs.readyState === WebSocket.OPEN &&
+            now - lastForceEndTurnAt > 1000
+          ) {
+            lastForceEndTurnAt = now;
+            dgWs.send(JSON.stringify({ type: 'ForceEndTurn' }));
+          }
         }
       } catch {
         // ignore non-JSON client text frames
