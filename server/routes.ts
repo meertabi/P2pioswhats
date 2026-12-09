@@ -170,6 +170,7 @@ import {
   getMikoVoiceUserStatus,
   setUserMikoDailyQuotaOverride,
 } from './mikoVoice.ts';
+import { getEngineConfig, saveEngineConfig, type ConfigurableEngine } from './translateEngineConfig.ts';
 
 
 const uploadAvatarMemory = multer({
@@ -7192,13 +7193,53 @@ export function createApiRouter(): express.Router {
   );
 
   router.get('/khuljasimsim/apikeys', requireAdmin, (_req: AuthedRequest, res) => {
-    const keysDef = [
-      { key: 'GEMINI_API_KEY', label: 'Gemini API Key', category: 'translations', description: 'Google Gemini AI API key for Pro and Lite Pro translation engines.' },
+    const keysDef: Array<{
+      key: string;
+      label: string;
+      category: string;
+      description: string;
+      engineTiers?: Array<{ tier: ConfigurableEngine; label: string; defaultModel: string }>;
+    }> = [
+      {
+        key: 'GEMINI_API_KEY',
+        label: 'Gemini API Key',
+        category: 'translations',
+        description: 'Google Gemini AI API key for Pro and Lite Pro translation engines.',
+        engineTiers: [
+          { tier: 'pro', label: 'Pro', defaultModel: 'gemini-4-hydrogen' },
+          { tier: 'lite_pro', label: 'Lite Pro', defaultModel: 'gemini-3.1-flash-lite' },
+        ],
+      },
       { key: 'DEEPL_API_KEY', label: 'DeepL API Key', category: 'translations', description: 'DeepL Translate API key for Lite Max translation engine.' },
-      { key: 'GROQ_TRANSLATE_API_KEY', label: 'Spitze API Key (Groq 2nd)', category: 'translations', description: 'Dedicated Groq API key exclusively for the Spitze translation engine.' },
-      { key: 'A2AGENT_API_KEY', label: 'Bunny API Key (A2Agent DeepSeek)', category: 'translations', description: 'DeepSeek / A2Agent API key exclusively for the Bunny translation engine.' },
-      { key: 'KIRA_API_KEY', label: 'Poop API Key (Kira)', category: 'translations', description: 'Kira API key exclusively for the Poop (beta) translation engine.' },
+      {
+        key: 'GROQ_TRANSLATE_API_KEY',
+        label: 'Spitze API Key (Groq 2nd)',
+        category: 'translations',
+        description: 'Dedicated Groq API key exclusively for the Spitze translation engine.',
+        engineTiers: [{ tier: 'spitze', label: 'Spitze', defaultModel: 'llama-3.3-70b-versatile' }],
+      },
+      {
+        key: 'A2AGENT_API_KEY',
+        label: 'Bunny API Key (A2Agent DeepSeek)',
+        category: 'translations',
+        description: 'DeepSeek / A2Agent API key exclusively for the Bunny translation engine.',
+        engineTiers: [{ tier: 'bunny', label: 'Bunny', defaultModel: 'deepseek-chat' }],
+      },
+      {
+        key: 'KIRA_API_KEY',
+        label: 'Poop API Key (Kira)',
+        category: 'translations',
+        description: 'Kira API key exclusively for the Poop (beta) translation engine.',
+        engineTiers: [
+          {
+            tier: 'poop',
+            label: 'Poop (beta)',
+            defaultModel: (process.env.KIRA_MODEL || '').trim() || 'subq-savant-1.4',
+          },
+        ],
+      },
       { key: 'KIRA_API_URL', label: 'Poop API URL (Kira)', category: 'translations', description: 'Kira endpoint base URL for the Poop translation engine.' },
+      { key: 'KIRA_MODEL', label: 'Poop Model ID (Kira)', category: 'translations', description: 'Model ID used by the Poop (beta) translation engine (e.g. subq-savant-1.4 or any model available on your Kira key).' },
       { key: 'METERED_API_KEY', label: 'Metered API Key', category: 'calling', description: 'Metered TURN relay API key for voice calls.' },
       { key: 'METERED_SECRET_KEY', label: 'Metered Secret Key', category: 'calling', description: 'Metered TURN usage monitoring and quota enforcement secret key.' },
       { key: 'METERED_APP_NAME', label: 'Metered App Subdomain', category: 'calling', description: 'Metered app name or host subdomain (*.metered.live).' },
@@ -7210,6 +7251,7 @@ export function createApiRouter(): express.Router {
       { key: 'B2_BUCKET_ID', label: 'Backblaze B2 Bucket ID', category: 'storage', description: 'Target B2 bucket identifier.' },
       { key: 'B2_BUCKET_NAME', label: 'Backblaze B2 Bucket Name', category: 'storage', description: 'Target B2 bucket name.' },
       { key: 'GROQ_API_KEY', label: 'Miko AI Companion API Key', category: 'ai', description: 'Groq Cloud API key for Miko AI assistant responses.' },
+      { key: 'DEEPGRAM_API_KEY', label: 'Miko Voice Call API Key (Deepgram)', category: 'ai', description: 'Deepgram Voice Agent API key for live voice calls with Miko.' },
       { key: 'GBRAIN_URL', label: 'GBrain Long-Term Memory URL', category: 'ai', description: 'GBrain vector memory endpoint for Miko AI.' },
       { key: 'GBRAIN_TOKEN', label: 'GBrain Memory Bearer Token', category: 'ai', description: 'Authentication token for GBrain memory.' },
       { key: 'FIREBASE_FCM_SERVICE_ACCOUNT', label: 'Firebase FCM Service Account JSON', category: 'general', description: 'Service account private key JSON for Android push notifications.' },
@@ -7218,11 +7260,29 @@ export function createApiRouter(): express.Router {
     ];
 
     const keys = keysDef.map((def) => {
-      const val = process.env[def.key] || '';
+      let val = process.env[def.key] || '';
+      if (def.key === 'KIRA_MODEL') {
+        const poopCfg = getEngineConfig('poop');
+        val = poopCfg.model || val;
+      }
+      const linkedEngines = def.engineTiers?.map((et) => {
+        const cfg = getEngineConfig(et.tier);
+        return {
+          tier: et.tier,
+          label: et.label,
+          overrideModel: cfg.model || '',
+          effectiveModel: cfg.model || et.defaultModel,
+          defaultModel: et.defaultModel,
+        };
+      });
       return {
-        ...def,
+        key: def.key,
+        label: def.label,
+        category: def.category,
+        description: def.description,
         value: val,
         configured: Boolean(val.trim()),
+        linkedEngines,
       };
     });
 
@@ -7252,6 +7312,15 @@ export function createApiRouter(): express.Router {
     ).run(secretRowKey, valStr, nowIso);
 
     persistPlatformSettingKeyToCloudBg(secretRowKey);
+
+    if (keyName === 'KIRA_MODEL') {
+      try {
+        saveEngineConfig('poop', { model: valStr }, 'admin', 'Updated via API Keys');
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid Poop model name.' });
+        return;
+      }
+    }
 
     res.json({ ok: true, key: keyName });
   });

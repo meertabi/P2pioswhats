@@ -1,5 +1,6 @@
 import express from 'express';
 import { db } from './db.ts';
+import { persistPlatformSettingKeyToCloudBg } from './cloudSync.ts';
 import {
   type ConfigurableEngine,
   type EngineConfig,
@@ -314,6 +315,15 @@ export function createEnginesRouter(deps: {
 
     try {
       saveEngineConfig(tier, body, 'admin');
+      if (tier === 'poop' && body.model !== undefined) {
+        const nextKiraModel = body.model.trim();
+        process.env.KIRA_MODEL = nextKiraModel;
+        const nowIso = new Date().toISOString();
+        db.prepare(
+          'INSERT INTO platform_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+        ).run('app_secret_KIRA_MODEL', nextKiraModel, nowIso);
+        persistPlatformSettingKeyToCloudBg('app_secret_KIRA_MODEL');
+      }
       res.json({ ok: true, engine: getEngineObject(tier) });
     } catch (saveErr) {
       res.status(400).json({ error: saveErr instanceof Error ? saveErr.message : String(saveErr) });
@@ -328,6 +338,14 @@ export function createEnginesRouter(deps: {
       return;
     }
     resetEngineConfig(tier, 'admin');
+    if (tier === 'poop') {
+      process.env.KIRA_MODEL = '';
+      const nowIso = new Date().toISOString();
+      db.prepare(
+        'INSERT INTO platform_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+      ).run('app_secret_KIRA_MODEL', '', nowIso);
+      persistPlatformSettingKeyToCloudBg('app_secret_KIRA_MODEL');
+    }
     res.json({ ok: true, engine: getEngineObject(tier) });
   });
 
@@ -392,7 +410,7 @@ export function createEnginesRouter(deps: {
         const apiKey = process.env.A2AGENT_API_KEY?.trim();
         if (!apiKey) throw new Error('A2AGENT_API_KEY is not configured.');
         const r = await fetch('https://api.a2agent.me/v1/models', {
-          headers: { Authorization: `Bearer ${apiKey}` },
+          headers: { Authorization: `Bearer ${apiKey}`, 'User-Agent': 'aistudio-build' },
         });
         if (!r.ok) throw new Error(`Provider returned HTTP ${r.status}`);
         const data = (await r.json()) as { data?: Array<{ id?: string }> };
@@ -407,11 +425,37 @@ export function createEnginesRouter(deps: {
         const { apiKey, endpointUrl } = deps.getKiraCredentials();
         const modelsUrl = endpointUrl.replace(/\/chat\/completions|\/completions/g, '/models');
         const r = await fetch(modelsUrl, {
-          headers: { Authorization: `Bearer ${apiKey}` },
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            'User-Agent': 'aistudio-build',
+          },
         });
         if (!r.ok) throw new Error(`Kira endpoint returned HTTP ${r.status}`);
-        const data = (await r.json()) as { data?: Array<{ id?: string }> };
-        const models = (data.data || []).map((m) => m.id || '').filter(Boolean);
+        const raw = (await r.json()) as
+          | { data?: Array<{ id?: string } | string>; models?: Array<{ id?: string; name?: string } | string> }
+          | Array<{ id?: string } | string>;
+        const listRaw = Array.isArray(raw)
+          ? raw
+          : Array.isArray(raw?.data)
+            ? raw.data
+            : Array.isArray(raw?.models)
+              ? raw.models
+              : [];
+        const models = Array.from(
+          new Set(
+            listRaw
+              .map((m) => {
+                if (typeof m === 'string') return m.trim();
+                if (m && typeof m === 'object') {
+                  const obj = m as { id?: unknown; name?: unknown };
+                  if (typeof obj.id === 'string') return obj.id.trim();
+                  if (typeof obj.name === 'string') return obj.name.trim();
+                }
+                return '';
+              })
+              .filter(Boolean)
+          )
+        );
         res.json({
           models,
           note: 'This list shows all Kira models; your key may only allow some of them. Use Test to confirm.',

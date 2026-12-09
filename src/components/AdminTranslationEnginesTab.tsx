@@ -282,6 +282,7 @@ function BuiltInEngineCard({ engine, onUpdated, onSwitchToApiKeys }: BuiltInCard
   const [availableModels, setAvailableModels] = useState<string[]>([]);
   const [modelsNote, setModelsNote] = useState<string | null>(null);
   const [loadingModels, setLoadingModels] = useState(false);
+  const [modelsAutoAttempted, setModelsAutoAttempted] = useState(false);
 
   const [saving, setSaving] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
@@ -354,7 +355,7 @@ function BuiltInEngineCard({ engine, onUpdated, onSwitchToApiKeys }: BuiltInCard
     return payload;
   };
 
-  const handleLoadModels = async () => {
+  const handleLoadModels = useCallback(async (silent = false) => {
     setLoadingModels(true);
     try {
       const res = await adminApiRequest<{ models: string[]; note?: string }>(
@@ -362,17 +363,28 @@ function BuiltInEngineCard({ engine, onUpdated, onSwitchToApiKeys }: BuiltInCard
       );
       setAvailableModels(res.models || []);
       setModelsNote(res.note || null);
-      if ((res.models || []).length === 0) {
-        showToast('No models returned by provider.', 'info');
-      } else {
-        showToast(`Loaded ${res.models.length} models.`, 'success');
+      if (!silent) {
+        if ((res.models || []).length === 0) {
+          showToast('No models returned by provider.', 'info');
+        } else {
+          showToast(`Loaded ${res.models.length} models.`, 'success');
+        }
       }
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Unable to load models.', 'error');
+      if (!silent) {
+        showToast(err instanceof Error ? err.message : 'Unable to load models.', 'error');
+      }
     } finally {
       setLoadingModels(false);
     }
-  };
+  }, [engine.tier, showToast]);
+
+  useEffect(() => {
+    if (expanded && engine.configurable && engine.keyConfigured && !modelsAutoAttempted) {
+      setModelsAutoAttempted(true);
+      void handleLoadModels(true);
+    }
+  }, [expanded, engine.configurable, engine.keyConfigured, modelsAutoAttempted, handleLoadModels]);
 
   const handleSave = async (force = false) => {
     setSaving(true);
@@ -586,8 +598,38 @@ function BuiltInEngineCard({ engine, onUpdated, onSwitchToApiKeys }: BuiltInCard
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   <div className="space-y-1.5">
                     <label className="block text-xs font-semibold text-slate-700 dark:text-slate-200">
-                      Model Override (leave empty to use default)
+                      Model Override (select or type model ID; empty = default)
                     </label>
+                    {availableModels.length > 0 && (
+                      <select
+                        value={
+                          model.trim() === ''
+                            ? '__default__'
+                            : availableModels.includes(model.trim())
+                              ? model.trim()
+                              : '__custom__'
+                        }
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          if (v === '__default__') {
+                            setModel('');
+                          } else if (v !== '__custom__') {
+                            setModel(v);
+                          }
+                        }}
+                        className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#202C33] border border-slate-200 dark:border-slate-700 text-xs font-mono text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#00A884]"
+                      >
+                        <option value="__default__">{defaultModelPlaceholder}</option>
+                        {availableModels.map((m) => (
+                          <option key={m} value={m}>
+                            {m}
+                          </option>
+                        ))}
+                        {model.trim() !== '' && !availableModels.includes(model.trim()) && (
+                          <option value="__custom__">Custom: {model.trim()}</option>
+                        )}
+                      </select>
+                    )}
                     <div className="flex gap-2">
                       <input
                         type="text"
@@ -605,7 +647,7 @@ function BuiltInEngineCard({ engine, onUpdated, onSwitchToApiKeys }: BuiltInCard
                       <button
                         type="button"
                         disabled={loadingModels}
-                        onClick={() => void handleLoadModels()}
+                        onClick={() => void handleLoadModels(false)}
                         className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
                       >
                         {loadingModels ? (
