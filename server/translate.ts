@@ -87,10 +87,22 @@ import {
   resetCustomEngineStats,
   getEngineTombstoneName,
   ENGINE_PRESETS,
+  scrubSecretsFromString,
   type CustomEngine,
 } from './customEngines.ts';
 import { callCustomEngineOnce, CustomEngineFatalError } from './customEngineClient.ts';
 import { createEnginesRouter, createCustomEnginesRouter } from './translateAdminRoutes.ts';
+import {
+  withKiraKeyLease,
+  releaseKiraJob,
+  parkKiraKey,
+  hasHealthyKiraKey,
+  getConfiguredKiraKeyNames,
+  getFirstKiraApiKey,
+  getAllKiraApiKeys,
+  getKiraKeyPoolStatus,
+  kiraKeySlotNumber,
+} from './kiraKeyPool.ts';
 
 export type BuiltInTier = 'pro' | 'lite_pro' | 'lite_max' | 'spitze' | 'bunny' | 'poop';
 export type EngineTier = BuiltInTier | `custom_${string}`;
@@ -1348,6 +1360,8 @@ function getKiraConcurrency(): number {
 }
 
 class KiraFatalConfigError extends Error {
+  /** true when the Poop API rejected the key itself (HTTP 401/403). */
+  authFailed = false;
   constructor(message: string) {
     super(message);
     this.name = 'KiraFatalConfigError';
@@ -1381,7 +1395,7 @@ function resolveKiraEndpointUrl(): string {
 }
 
 function getKiraCredentials(): { apiKey: string; endpointUrl: string } {
-  const apiKey = process.env.KIRA_API_KEY?.trim();
+  const apiKey = getFirstKiraApiKey();
   if (!apiKey) {
     throw new KiraFatalConfigError('Poop💩 (beta) translation engine API credentials are not configured on the server.');
   }
@@ -1645,8 +1659,12 @@ async function callKiraStreamingOnce(params: {
   userPrompt: string;
   controller: { paused: boolean; cancelled: boolean };
   draftOverride?: Partial<EngineConfig>;
+  /** Key chosen by the Poop key pool. Defaults to the first configured key. */
+  apiKeyOverride?: string;
 }): Promise<string> {
-  const { apiKey, endpointUrl } = getKiraCredentials();
+  const creds = getKiraCredentials();
+  const apiKey = params.apiKeyOverride || creds.apiKey;
+  const endpointUrl = creds.endpointUrl;
 
   const totalAbort = new AbortController();
   let connectTimedOut = false;
@@ -1708,9 +1726,11 @@ async function callKiraStreamingOnce(params: {
       const errBytes = await res.arrayBuffer().catch(() => new ArrayBuffer(0));
       const errBody = new TextDecoder('utf-8').decode(errBytes);
       if (res.status === 401 || res.status === 403) {
-        throw new KiraFatalConfigError(
+        const authErr = new KiraFatalConfigError(
           'Poop💩 (beta) translation engine API credentials are invalid or unauthorized.'
         );
+        authErr.authFailed = true;
+        throw authErr;
       }
       const transientErr = new Error(errBody || `HTTP ${res.status}`) as Error & { httpStatus?: number };
       transientErr.httpStatus = res.status;
@@ -2543,9 +2563,38 @@ export interface JsonEngineRuntime {
   engineId: EngineTier;
 }
 
+/**
+ * One Poop request through the key pool: the job's own key, inside the job's fair share.
+ * A rejected key (401/403) is paused for 10 minutes and the request is retried on another key;
+ * a rate-limited key (429) is paused for 30 seconds.
+ */
+async function callKiraPooled(p: {
+  systemPrompt: string;
+  userPrompt: string;
+  controller: { paused: boolean; cancelled: boolean };
+}): Promise<string> {
+  return withKiraKeyLease(p.controller, getKiraConcurrency(), async (apiKey, keyName) => {
+    try {
+      return await callKiraStreamingOnce({ ...p, apiKeyOverride: apiKey || undefined });
+    } catch (err) {
+      if (keyName && err instanceof KiraFatalConfigError && err.authFailed) {
+        parkKiraKey(keyName, 10 * 60_000, 'key rejected');
+        if (hasHealthyKiraKey()) {
+          throw new Error('Poop💩 (beta) key unavailable, retrying on another key.');
+        }
+      }
+      const status = (err as { httpStatus?: number } | null)?.httpStatus;
+      if (keyName && status === 429) {
+        parkKiraKey(keyName, 30_000, 'rate limited');
+      }
+      throw err;
+    }
+  });
+}
+
 function kiraRuntime(): JsonEngineRuntime {
   return {
-    callOnce: async (p) => callKiraStreamingOnce(p),
+    callOnce: async (p) => callKiraPooled(p),
     concurrency: getKiraConcurrency(),
     batchParagraphs: 3,
     batchMaxChars: 2000,
@@ -3482,6 +3531,7 @@ async function runWithAutoResume(jobId: string): Promise<void> {
       broadcastJobEvent(jobId, 'paused', serializeJobSummary(errRow, checkpoint));
     }
   } finally {
+    releaseKiraJob(controller);
     activeJobControllers.delete(jobId);
     lastJobMetaCloudSyncAt.delete(jobId);
     lastCheckpointCloudSyncAt.delete(jobId);
@@ -4894,6 +4944,47 @@ export function createKhuljasimsimTranslateRouter(): express.Router {
   const router = express.Router();
   router.use(requireAdmin);
 
+  // Poop💩 (beta) key pool: live usage per key (key values are never returned)
+  router.get('/poop-key-pool', (_req, res) => {
+    const capacity = getKiraConcurrency();
+    res.json({ capacity, keys: getKiraKeyPoolStatus(capacity) });
+  });
+
+  // Poop💩 (beta) key pool: send one tiny request with every configured key
+  router.post('/poop-key-pool/test', async (_req, res) => {
+    const names = getConfiguredKiraKeyNames();
+    const allKeys = getAllKiraApiKeys();
+    const results = await Promise.all(
+      names.map(async (name) => {
+        const started = Date.now();
+        const ctrl = { paused: false, cancelled: false };
+        const timer = setTimeout(() => {
+          ctrl.cancelled = true;
+        }, 45_000);
+        try {
+          await callKiraStreamingOnce({
+            systemPrompt: 'Reply with the single word OK.',
+            userPrompt: 'OK',
+            controller: ctrl,
+            apiKeyOverride: (process.env[name] || '').trim(),
+          });
+          return { slot: kiraKeySlotNumber(name), ok: true, ms: Date.now() - started };
+        } catch (err) {
+          const raw = ctrl.cancelled ? 'No answer within 45 seconds.' : err instanceof Error ? err.message : String(err);
+          return {
+            slot: kiraKeySlotNumber(name),
+            ok: false,
+            ms: Date.now() - started,
+            error: scrubSecretsFromString(raw, allKeys).slice(0, 300),
+          };
+        } finally {
+          clearTimeout(timer);
+        }
+      })
+    );
+    res.json({ results });
+  });
+
   // Mount Admin Translation Engine management routes
   router.use(
     '/engines',
@@ -4933,7 +5024,7 @@ export function createKhuljasimsimTranslateRouter(): express.Router {
         groqTranslateConfigured: Boolean(process.env.GROQ_TRANSLATE_API_KEY?.trim()),
         a2agentConfigured: Boolean(process.env.A2AGENT_API_KEY?.trim()),
         kiraConfigured: Boolean(
-          process.env.KIRA_API_KEY?.trim() &&
+          getFirstKiraApiKey() &&
             (process.env.KIRA_API_URL?.trim() || process.env.KIRA_BASE_URL?.trim())
         ),
         b2Configured: isB2Configured(),

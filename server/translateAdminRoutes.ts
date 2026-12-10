@@ -43,6 +43,7 @@ import {
   sanitizeTranslatedInlineHtml,
 } from './epub.ts';
 import { GoogleGenAI } from '@google/genai';
+import { getFirstKiraApiKey, getAllKiraApiKeys } from './kiraKeyPool.ts';
 
 // In-memory rate limiting and active test tracking for admin test endpoints
 const activeTestAdmins = new Set<string>();
@@ -157,7 +158,7 @@ export function createEnginesRouter(deps: {
       defaultModel = 'deepseek-chat';
     } else if (tier === 'poop') {
       keyConfigured = Boolean(
-        process.env.KIRA_API_KEY?.trim() &&
+        getFirstKiraApiKey() &&
           (process.env.KIRA_API_URL?.trim() || process.env.KIRA_BASE_URL?.trim())
       );
       defaultModel = deps.getKiraModelId();
@@ -637,7 +638,7 @@ export function createEnginesRouter(deps: {
           process.env.GEMINI_API_KEY || '',
           process.env.GROQ_TRANSLATE_API_KEY || '',
           process.env.A2AGENT_API_KEY || '',
-          process.env.KIRA_API_KEY || '',
+          ...getAllKiraApiKeys(),
         ]),
         outputs: [],
         validationErrors: [msg],

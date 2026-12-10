@@ -7235,9 +7235,9 @@ export function createApiRouter(): express.Router {
       },
       {
         key: 'KIRA_API_KEY',
-        label: 'Poop API Key (Kira)',
+        label: 'Poop API Key 1 (Kira)',
         category: 'translations',
-        description: 'Kira API key exclusively for the Poop (beta) translation engine.',
+        description: 'Kira API key exclusively for the Poop (beta) translation engine. Add more keys below (Key 2-5) to share the load between users.',
         engineTiers: [
           {
             tier: 'poop',
@@ -7246,6 +7246,10 @@ export function createApiRouter(): express.Router {
           },
         ],
       },
+      { key: 'KIRA_API_KEY_2', label: 'Poop API Key 2 (Kira)', category: 'translations', description: 'Optional extra Poop key. New users are placed on the least busy key automatically.' },
+      { key: 'KIRA_API_KEY_3', label: 'Poop API Key 3 (Kira)', category: 'translations', description: 'Optional extra Poop key. New users are placed on the least busy key automatically.' },
+      { key: 'KIRA_API_KEY_4', label: 'Poop API Key 4 (Kira)', category: 'translations', description: 'Optional extra Poop key. New users are placed on the least busy key automatically.' },
+      { key: 'KIRA_API_KEY_5', label: 'Poop API Key 5 (Kira)', category: 'translations', description: 'Optional extra Poop key. New users are placed on the least busy key automatically.' },
       { key: 'KIRA_API_URL', label: 'Poop API URL (Kira)', category: 'translations', description: 'Kira endpoint base URL for the Poop translation engine.' },
       { key: 'KIRA_MODEL', label: 'Poop Model ID (Kira)', category: 'translations', description: 'Model ID used by the Poop (beta) translation engine (e.g. subq-savant-1.4 or any model available on your Kira key).' },
       { key: 'METERED_API_KEY', label: 'Metered API Key', category: 'calling', description: 'Metered TURN relay API key for voice calls.' },

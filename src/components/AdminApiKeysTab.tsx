@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { adminApiRequest } from '../lib/api.ts';
 import { useToast } from '../context/ToastContext.tsx';
+import { AdminPoopKeyPoolPanel } from './AdminPoopKeyPoolPanel.tsx';
 
 interface LinkedEngineInfo {
   tier: 'pro' | 'lite_pro' | 'spitze' | 'bunny' | 'poop';
@@ -247,6 +248,8 @@ export function AdminApiKeysTab() {
           Refresh Keys
         </button>
       </div>
+
+      <AdminPoopKeyPoolPanel />
 
       {loading && keysList.length === 0 ? (
         <div className="p-8 rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-slate-800 text-center text-sm text-slate-500">
