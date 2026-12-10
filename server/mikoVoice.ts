@@ -426,6 +426,8 @@ export function attachMikoVoiceServer(server: HttpServer): void {
     let firstUnsupportedNoticeSent = false;
     let agentSpeaking = false;
     let lastUserActivityAt = Date.now();
+    // Deepgram does not always send AgentStartedSpeaking, so "Miko is talking" is also tracked from her audio.
+    let lastAgentAudioAt = 0;
     let keepAliveTimer: ReturnType<typeof setInterval> | null = null;
     let limitTimer: ReturnType<typeof setInterval> | null = null;
     const userLines: string[] = [];
@@ -544,6 +546,7 @@ export function attachMikoVoiceServer(server: HttpServer): void {
       if (ended) return;
 
       if (isBinary) {
+        lastAgentAudioAt = Date.now();
         if (clientWs.readyState === WebSocket.OPEN) {
           clientWs.send(data, { binary: true });
         }
@@ -638,7 +641,9 @@ export function attachMikoVoiceServer(server: HttpServer): void {
             endCall('limit');
             return;
           }
-          if (!agentSpeaking && Date.now() - lastUserActivityAt >= silenceLimitMs) {
+          // Silence = nobody talked: count from the later of the user's last words and Miko's last audio,
+          // so a long answer from Miko no longer ends the call with "silence" while she is still speaking.
+          if (!agentSpeaking && Date.now() - Math.max(lastUserActivityAt, lastAgentAudioAt) >= silenceLimitMs) {
             endCall('silence');
           }
         }, TICK_INTERVAL_MS);

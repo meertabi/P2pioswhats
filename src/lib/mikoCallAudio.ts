@@ -215,6 +215,243 @@ class MikoPcm16CaptureProcessor extends AudioWorkletProcessor {
 registerProcessor('miko-pcm16-capture', MikoPcm16CaptureProcessor);
 `;
 
+const PLAYER_WORKLET_CODE = `
+// Miko playback worklet: one continuous player (no per-chunk seams) that raises the pitch WITHOUT
+// speeding the voice up. Deepgram sends the voice at real-time pace, so playing it faster than 1x
+// (old playbackRate = pitch) always ran the queue dry and made Miko stop-start mid sentence.
+// Pipeline: 24 kHz input -> WSOLA time-stretch by pitch -> resample by pitch to the device rate.
+class MikoPlayerProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.IN_RATE = 24000;
+    this.RING = 1 << 21; // ~87 s of 24 kHz audio
+    this.MASK = this.RING - 1;
+    this.ring = new Float32Array(this.RING);
+    this.wr = 0; // absolute write index (samples)
+    // WSOLA
+    this.L = 768; // 32 ms frame
+    this.HS = 384; // synthesis hop (50 % overlap)
+    this.TOL = 144; // +-6 ms search
+    this.win = new Float32Array(this.L);
+    for (let i = 0; i < this.L; i++) this.win[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / this.L);
+    this.ola = new Float32Array(this.L);
+    // stretched stream waiting to be resampled
+    this.sCap = 8192;
+    this.sBuf = new Float32Array(this.sCap);
+    this.sLen = 0;
+    this.sPos = 0; // fractional read position inside sBuf
+    this.pitch = 1;
+    this.prebufferS = 0.35;
+    this.rebufferS = 0.12;
+    this.flushed = false;
+    this.idleBlocks = 0;
+    this.resetStream();
+    this.port.onmessage = (e) => {
+      const d = e.data;
+      if (d instanceof Float32Array) {
+        this.push(d);
+      } else if (d && d.type === 'pitch') {
+        const p = Number(d.value);
+        if (Number.isFinite(p) && p >= 0.5 && p <= 2) this.pitch = p;
+      } else if (d && d.type === 'clear') {
+        this.wr = 0;
+        this.resetStream();
+      } else if (d && d.type === 'flush') {
+        this.flushed = true;
+      }
+    };
+  }
+
+  resetStream() {
+    this.rd = this.wr; // nominal analysis position (float, absolute)
+    this.prevStart = -1; // actual start of the previous WSOLA frame (absolute), -1 = none
+    this.ola.fill(0);
+    this.sLen = 0;
+    this.sPos = 0;
+    this.playing = false;
+    this.needS = this.prebufferS;
+    this.flushed = false;
+    this.idleBlocks = 0;
+    this.underrunPending = false;
+  }
+
+  push(f32) {
+    let n = f32.length;
+    let src = 0;
+    if (n > this.RING) {
+      src = n - this.RING;
+      n = this.RING;
+    }
+    for (let i = 0; i < n; i++) this.ring[(this.wr + i) & this.MASK] = f32[src + i];
+    this.wr += n;
+    if (this.underrunPending) {
+      // audio kept coming after the queue ran dry = shaky network: keep a slightly bigger cushion (max 0.6 s)
+      this.underrunPending = false;
+      this.prebufferS = Math.min(0.6, this.prebufferS + 0.1);
+      this.rebufferS = Math.min(0.4, this.rebufferS + 0.07);
+      this.needS = Math.max(this.needS, this.rebufferS);
+    }
+    this.flushed = false;
+    this.idleBlocks = 0;
+  }
+
+  available() {
+    return this.wr - Math.floor(this.rd);
+  }
+
+  at(abs) {
+    if (abs < 0 || abs >= this.wr) return 0;
+    return this.ring[abs & this.MASK];
+  }
+
+  // Produce one WSOLA frame (HS stretched samples). Returns false if input is not there yet.
+  makeFrame() {
+    const L = this.L;
+    const HS = this.HS;
+    const TOL = this.TOL;
+    const ha = HS / this.pitch; // analysis hop: stretch by pitch
+    let start;
+    if (this.prevStart < 0) {
+      start = Math.floor(this.rd);
+      if (start + L > this.wr && !this.flushed) return false;
+    } else {
+      const nominal = Math.floor(this.rd + ha);
+      const tmpl = this.prevStart + HS; // natural continuation of the previous frame
+      const need = Math.max(nominal + TOL + L, tmpl + L);
+      if (need > this.wr && !this.flushed) return false;
+      // coarse search (step 2, every 2nd sample over the first half frame), then refine +-1
+      const lo = Math.max(nominal - TOL, this.prevStart + 1);
+      const hi = nominal + TOL;
+      const M = L >> 1;
+      let best = nominal;
+      let bestScore = -Infinity;
+      for (let k = lo; k <= hi; k += 2) {
+        let c = 0;
+        let e = 1e-9;
+        for (let i = 0; i < M; i += 2) {
+          const a = this.at(k + i);
+          c += a * this.at(tmpl + i);
+          e += a * a;
+        }
+        const s = c / Math.sqrt(e);
+        if (s > bestScore) {
+          bestScore = s;
+          best = k;
+        }
+      }
+      for (let k = best - 1; k <= best + 1; k += 2) {
+        if (k < lo || k > hi) continue;
+        let c = 0;
+        let e = 1e-9;
+        for (let i = 0; i < M; i += 2) {
+          const a = this.at(k + i);
+          c += a * this.at(tmpl + i);
+          e += a * a;
+        }
+        const s = c / Math.sqrt(e);
+        if (s > bestScore) {
+          bestScore = s;
+          best = k;
+        }
+      }
+      start = best;
+      this.rd += ha;
+    }
+    // overlap-add
+    const ola = this.ola;
+    const win = this.win;
+    for (let i = 0; i < L; i++) ola[i] += this.at(start + i) * win[i];
+    this.prevStart = start;
+    // first HS samples are final
+    if (this.sLen + HS > this.sCap) this.compactS();
+    for (let i = 0; i < HS; i++) this.sBuf[this.sLen + i] = ola[i];
+    this.sLen += HS;
+    ola.copyWithin(0, HS);
+    ola.fill(0, L - HS);
+    return true;
+  }
+
+  compactS() {
+    const keep = Math.floor(this.sPos) - 1; // keep one sample before the read position (cubic needs it)
+    if (keep <= 0) return;
+    this.sBuf.copyWithin(0, keep, this.sLen);
+    this.sLen -= keep;
+    this.sPos -= keep;
+  }
+
+  sAt(i) {
+    return i >= 0 && i < this.sLen ? this.sBuf[i] : 0;
+  }
+
+  // Reply finished: nothing more is coming and every input sample (incl. the overlap tail) was rendered.
+  inputDone() {
+    return this.flushed && this.prevStart >= 0 && this.rd >= this.wr + this.HS;
+  }
+
+  process(_inputs, outputs) {
+    const out = outputs[0][0];
+    if (!out) return true;
+    const n = out.length;
+    const step = (this.pitch * this.IN_RATE) / sampleRate;
+
+    if (!this.playing) {
+      const have = this.available() / this.IN_RATE;
+      if (have > 0 && (have >= this.needS || this.flushed)) {
+        this.playing = true;
+        this.idleBlocks = 0;
+      } else if (this.flushed && have <= 0) {
+        // the reply ended exactly when the queue ran dry
+        if (this.prevStart >= 0) this.resetStream();
+        out.fill(0);
+        return true;
+      } else {
+        // a reply that ends below the cushion and never gets a flush still plays after ~0.4 s
+        if (have > 0) {
+          this.idleBlocks++;
+          if (this.idleBlocks * n > 0.4 * sampleRate) this.flushed = true;
+        }
+        out.fill(0);
+        return true;
+      }
+    }
+
+    for (let j = 0; j < n; j++) {
+      while (this.sPos + 3 >= this.sLen && !this.inputDone()) {
+        if (!this.makeFrame()) break;
+      }
+      if (this.sPos + 3 >= this.sLen) {
+        for (let k = j; k < n; k++) out[k] = 0;
+        if (this.inputDone()) {
+          // end of the reply: go idle, next audio starts a fresh stream
+          this.resetStream();
+          this.port.postMessage({ type: 'drained' });
+        } else {
+          // underrun in the middle of a reply (network hiccup): wait for a small cushion
+          this.playing = false;
+          this.needS = this.rebufferS;
+          this.underrunPending = true;
+          this.port.postMessage({ type: 'underrun' });
+        }
+        return true;
+      }
+      const i = Math.floor(this.sPos);
+      const t = this.sPos - i;
+      const y0 = this.sAt(i - 1);
+      const y1 = this.sAt(i);
+      const y2 = this.sAt(i + 1);
+      const y3 = this.sAt(i + 2);
+      // Catmull-Rom
+      out[j] =
+        y1 +
+        0.5 * t * (y2 - y0 + t * (2 * y0 - 5 * y1 + 4 * y2 - y3 + t * (3 * (y1 - y2) + y3 - y0)));
+      this.sPos += step;
+    }
+    return true;
+  }
+}
+registerProcessor('miko-player', MikoPlayerProcessor);
+`;
+
 export interface MikoVoiceCallController {
   setMuted: (muted: boolean) => void;
   hangup: () => void;
@@ -243,94 +480,32 @@ export async function startMikoVoiceCallSession(params: {
   let workletNode: AudioWorkletNode | null = null;
   let silentGain: GainNode | null = null;
   let playbackCtx: AudioContext | null = null;
+  let playerNode: AudioWorkletNode | null = null;
   let wakeLockSentinel: WakeLockSentinel | null = null;
   let ws: WebSocket | null = null;
 
-  const activeSources = new Set<AudioBufferSourceNode>();
-  let nextStartTime = 0;
-  let jitterLeadS = 0.4;
-  let pendingAudio: Float32Array[] = [];
-  let pendingSamples = 0;
-  let pendingTimer: ReturnType<typeof setTimeout> | null = null;
   let carryByte: number | null = null;
-  let turnHadAudio = false;
   let captionSeq = 0;
 
   const stopAllPlayback = () => {
-    for (const src of activeSources) {
-      try {
-        src.stop();
-      } catch {
-        // already stopped
-      }
-      try {
-        src.disconnect();
-      } catch {
-        // ignore
-      }
-    }
-    activeSources.clear();
-    nextStartTime = 0;
-    pendingAudio = [];
-    pendingSamples = 0;
-    if (pendingTimer) {
-      clearTimeout(pendingTimer);
-      pendingTimer = null;
-    }
+    playerNode?.port.postMessage({ type: 'clear' });
     carryByte = null;
-    turnHadAudio = false;
   };
 
   // Languages spoken with the Japanese voice use the "English" pitch slider.
   const AYUMI_VOICE_LANGS = new Set(['en', 'ur', 'hi', 'pa', 'ja']);
   const currentPitch = () => (AYUMI_VOICE_LANGS.has(currentLang) ? pitchEn : pitchOther);
 
-  const scheduleSamples = (samples: Float32Array, startAt: number): number => {
-    if (!playbackCtx) return startAt;
-    const pitch = currentPitch();
-    const audioBuffer = playbackCtx.createBuffer(1, samples.length, 24000);
-    audioBuffer.getChannelData(0).set(samples);
-    const src = playbackCtx.createBufferSource();
-    src.buffer = audioBuffer;
-    src.playbackRate.value = pitch;
-    src.connect(playbackCtx.destination);
-    src.start(startAt);
-    activeSources.add(src);
-    src.onended = () => {
-      activeSources.delete(src);
-      try {
-        src.disconnect();
-      } catch {
-        // ignore
-      }
-    };
-    return startAt + audioBuffer.duration / pitch;
+  const sendPitchToPlayer = () => {
+    playerNode?.port.postMessage({ type: 'pitch', value: currentPitch() });
   };
 
-  const flushPendingAudio = () => {
-    if (pendingTimer) {
-      clearTimeout(pendingTimer);
-      pendingTimer = null;
-    }
-    if (!playbackCtx || pendingSamples === 0) return;
-    const merged = new Float32Array(pendingSamples);
-    let offset = 0;
-    for (const part of pendingAudio) {
-      merged.set(part, offset);
-      offset += part.length;
-    }
-    pendingAudio = [];
-    pendingSamples = 0;
-    const startAt = Math.max(playbackCtx.currentTime + 0.02, nextStartTime);
-    nextStartTime = scheduleSamples(merged, startAt);
-  };
-
-  // Jitter buffer. Audio arrives from Deepgram at roughly real-time speed, but we play it slightly
-  // faster (pitch > 1), and the phone's network/CPU can pause for a moment. Without a cushion the queue
-  // runs dry mid-word and Miko stutters ("hel..lo i a..m mi..ko"). So at the start of every reply (and
-  // after any underrun) we collect jitterLeadS seconds of audio first, then play it smoothly.
+  // All of Miko's audio goes into ONE continuous AudioWorklet player (see PLAYER_WORKLET_CODE).
+  // It raises the pitch without speeding the voice up, so it never plays faster than Deepgram sends
+  // and the queue no longer runs dry mid sentence. It runs on the audio thread, so UI work
+  // (3D buddy, chat list) can't make the voice stutter.
   const enqueueAgentAudio = (data: ArrayBuffer) => {
-    if (!playbackCtx) return;
+    if (!playerNode) return;
     let bytes = new Uint8Array(data);
     if (carryByte !== null) {
       const joined = new Uint8Array(bytes.length + 1);
@@ -350,27 +525,7 @@ export async function startMikoVoiceCallSession(params: {
     for (let i = 0; i < count; i++) {
       samples[i] = view.getInt16(i * 2, true) / 32768;
     }
-
-    const stillQueuedS = nextStartTime - playbackCtx.currentTime;
-    if (pendingSamples === 0 && stillQueuedS > 0.005) {
-      // Healthy: append right after the audio that is already scheduled.
-      nextStartTime = scheduleSamples(samples, nextStartTime);
-      turnHadAudio = true;
-      return;
-    }
-    if (pendingSamples === 0 && turnHadAudio) {
-      // The queue ran dry in the middle of a reply: use a bigger cushion for the rest of the call (max 1 s).
-      jitterLeadS = Math.min(1.0, jitterLeadS + 0.15);
-    }
-    pendingAudio.push(samples);
-    pendingSamples += count;
-    turnHadAudio = true;
-    if (pendingSamples / 24000 >= jitterLeadS) {
-      flushPendingAudio();
-    } else if (!pendingTimer) {
-      // Very short replies may never reach the cushion size; play them shortly anyway.
-      pendingTimer = setTimeout(flushPendingAudio, Math.round(jitterLeadS * 1000) + 150);
-    }
+    playerNode.port.postMessage(samples, [samples.buffer]);
   };
 
   const cleanup = () => {
@@ -418,6 +573,15 @@ export async function startMikoVoiceCallSession(params: {
       void micCtx.close().catch(() => {});
       micCtx = null;
     }
+    if (playerNode) {
+      try {
+        playerNode.port.onmessage = null;
+        playerNode.disconnect();
+      } catch {
+        // ignore
+      }
+      playerNode = null;
+    }
     if (playbackCtx) {
       void playbackCtx.close().catch(() => {});
       playbackCtx = null;
@@ -462,15 +626,39 @@ export async function startMikoVoiceCallSession(params: {
         .catch(() => {});
     }
 
-    // Create playback context right inside user gesture chain
-    try {
-      playbackCtx = new AudioContext({ sampleRate: 24000 });
-    } catch {
-      playbackCtx = new AudioContext();
-    }
+    // Create playback context right inside user gesture chain. Use the device's own sample rate
+    // (forcing 24 kHz makes Android/Windows resample every block); the player worklet converts 24 kHz itself.
+    playbackCtx = new AudioContext({ latencyHint: 'playback' });
     if (playbackCtx.state === 'suspended') {
       await playbackCtx.resume().catch(() => {});
     }
+    const playerBlob = new Blob([PLAYER_WORKLET_CODE], { type: 'application/javascript' });
+    const playerUrl = URL.createObjectURL(playerBlob);
+    try {
+      await playbackCtx.audioWorklet.addModule(playerUrl);
+    } finally {
+      URL.revokeObjectURL(playerUrl);
+    }
+    if (cleanedUp || !playbackCtx) {
+      cleanup();
+      return {
+        setMuted: () => {},
+        hangup: () => {},
+        destroy: cleanup,
+      };
+    }
+    playerNode = new AudioWorkletNode(playbackCtx, 'miko-player', {
+      numberOfInputs: 0,
+      numberOfOutputs: 1,
+      outputChannelCount: [1],
+    });
+    playerNode.connect(playbackCtx.destination);
+    playerNode.port.onmessage = (evt: MessageEvent<{ type?: string }>) => {
+      if (evt.data?.type === 'underrun') {
+        console.debug('[miko-call] playback waited for network audio');
+      }
+    };
+    sendPitchToPlayer();
 
     // Acquire microphone stream & build AudioWorklet 16 kHz PCM16 pipeline
     micStream = await navigator.mediaDevices.getUserMedia({
@@ -572,6 +760,7 @@ export async function startMikoVoiceCallSession(params: {
         if (typeof msg.pitchOther === 'number' && Number.isFinite(msg.pitchOther)) {
           pitchOther = msg.pitchOther;
         }
+        sendPitchToPlayer();
         const remainingSeconds =
           typeof msg.remainingSeconds === 'number' && Number.isFinite(msg.remainingSeconds)
             ? msg.remainingSeconds
@@ -584,6 +773,7 @@ export async function startMikoVoiceCallSession(params: {
       if (type === 'lang') {
         if (typeof msg.lang === 'string' && msg.lang.trim()) {
           currentLang = msg.lang.trim().toLowerCase();
+          sendPitchToPlayer();
           callbacks.onLangChange?.(currentLang);
         }
         return;
@@ -601,15 +791,13 @@ export async function startMikoVoiceCallSession(params: {
       }
 
       if (type === 'AgentStartedSpeaking') {
-        turnHadAudio = false;
         callbacks.onStateChange?.('speaking');
         return;
       }
 
       if (type === 'AgentAudioDone') {
-        // All audio of this reply has arrived: play whatever is still waiting in the cushion.
-        flushPendingAudio();
-        turnHadAudio = false;
+        // All audio of this reply has arrived: let the player finish it even if it is shorter than the cushion.
+        playerNode?.port.postMessage({ type: 'flush' });
         callbacks.onStateChange?.('listening');
         return;
       }
