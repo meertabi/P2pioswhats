@@ -111,6 +111,15 @@ self.addEventListener('push', (event) => {
             url: callUrl,
           },
         });
+        if (payload.callId) {
+          await fetch(`/api/calls/${encodeURIComponent(payload.callId)}/ringing-ack`, {
+            method: 'POST',
+            credentials: 'include',
+            headers: {
+              'X-Requested-With': 'XMLHttpRequest',
+            },
+          }).catch(() => {});
+        }
         return;
       }
 

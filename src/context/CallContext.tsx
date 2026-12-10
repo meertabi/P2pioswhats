@@ -236,6 +236,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
     candidates: RTCIceCandidateInit[];
   } | null>(null);
   const syncingActiveCallRef = useRef(false);
+  const startedRingbackForCallRef = useRef<string | null>(null);
 
   const activeCallRef = useRef<ActiveCallSession | null>(null);
   activeCallRef.current = activeCall;
@@ -441,6 +442,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
   const clearTimersAndSignaling = useCallback(() => {
     stopIncomingRingtone();
     stopOutgoingRingback();
+    startedRingbackForCallRef.current = null;
     if (ringTimeoutRef.current !== null) {
       window.clearTimeout(ringTimeoutRef.current);
       ringTimeoutRef.current = null;
@@ -1244,7 +1246,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
           conversationId,
           direction: 'outgoing',
           peer,
-          state: 'ringing',
+          state: 'calling',
           signalingMode: effectiveMode,
           firestoreCallId: effectiveFsId,
           calleeFirebaseUid: created.calleeFirebaseUid || peer.firebaseUid || null,
@@ -1258,10 +1260,6 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
         };
         activeCallRef.current = nextSession;
         setActiveCall(nextSession);
-
-        if (isNotificationSoundEnabled()) {
-          startOutgoingRingback();
-        }
 
         if (effectiveMode === 'firestore' && effectiveFsId && myFbUid && created.calleeFirebaseUid && offer.sdp) {
           try {
@@ -1373,8 +1371,28 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
               call: CallLogItem | null;
               answerSdp?: RTCSessionDescriptionInit | { sdp?: string } | null;
               calleeIceCandidates?: RTCIceCandidateInit[];
+              ringingAcked?: boolean;
             }>('/calls/active');
             if (activeRes.call && activeRes.call.id === callRecord.id) {
+              if (
+                activeRes.call.status === 'ringing' &&
+                activeRes.ringingAcked &&
+                activeCallRef.current?.callId === callRecord.id &&
+                activeCallRef.current.state === 'calling'
+              ) {
+                activeCallRef.current = { ...activeCallRef.current, state: 'ringing' };
+                setActiveCall((prev) =>
+                  prev && prev.callId === callRecord.id && prev.state === 'calling'
+                    ? { ...prev, state: 'ringing' }
+                    : prev
+                );
+                if (startedRingbackForCallRef.current !== callRecord.id) {
+                  startedRingbackForCallRef.current = callRecord.id;
+                  if (isNotificationSoundEnabled()) {
+                    startOutgoingRingback();
+                  }
+                }
+              }
               if (activeRes.call.status === 'accepted' && activeRes.answerSdp && !remoteDescSetRef.current) {
                 const sdp =
                   typeof activeRes.answerSdp === 'string'
@@ -1920,6 +1938,13 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
           setActiveCall(incomingSession);
 
           void apiRequest(`/calls/${call.id}/ringing-ack`, { method: 'POST' }).catch(() => {});
+          sendWsEvent('call:signal', {
+            callId: call.id,
+            conversationId: call.conversationId,
+            targetUserId: caller.id,
+            signalType: 'ringing-ack',
+            payload: {},
+          });
 
           const isAppInForeground =
             document.visibilityState === 'visible' && document.hasFocus();
@@ -2036,11 +2061,20 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
         if (!curr || curr.callId !== callId) return;
 
         if (signalType === 'ringing-ack') {
-          setActiveCall((prev) =>
-            prev && prev.callId === callId && prev.direction === 'outgoing' && prev.state === 'calling'
-              ? { ...prev, state: 'ringing' }
-              : prev
-          );
+          if (curr.direction === 'outgoing' && curr.state === 'calling') {
+            activeCallRef.current = { ...curr, state: 'ringing' };
+            setActiveCall((prev) =>
+              prev && prev.callId === callId && prev.direction === 'outgoing' && prev.state === 'calling'
+                ? { ...prev, state: 'ringing' }
+                : prev
+            );
+            if (startedRingbackForCallRef.current !== callId) {
+              startedRingbackForCallRef.current = callId;
+              if (isNotificationSoundEnabled()) {
+                startOutgoingRingback();
+              }
+            }
+          }
           return;
         }
 
@@ -2219,6 +2253,13 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
             setActiveCall(incomingSession);
 
             void apiRequest(`/calls/${call.id}/ringing-ack`, { method: 'POST' }).catch(() => {});
+            sendWsEvent('call:signal', {
+              callId: call.id,
+              conversationId: call.conversationId,
+              targetUserId: peer.id,
+              signalType: 'ringing-ack',
+              payload: {},
+            });
             if (isNotificationSoundEnabled() && callAction !== 'answer') {
               startIncomingRingtone();
             }
@@ -2235,7 +2276,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
         syncingActiveCallRef.current = false;
       }
     },
-    [acceptIncomingCall, cleanupCallResources, handleRemoteIceCandidate, refreshCallHistory, showToast]
+    [acceptIncomingCall, cleanupCallResources, handleRemoteIceCandidate, refreshCallHistory, sendWsEvent, showToast]
   );
 
   // Hydrate pending incoming calls from server on login/reconnect/focus/notification tap

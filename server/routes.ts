@@ -4018,7 +4018,10 @@ export function createApiRouter(): express.Router {
     };
   }
 
+  const ringingAckedCallIds = new Set<string>();
+
   function closeOrphanCallRow(row: CallLogRow, nextStatus: 'missed' | 'ended', nowIso: string): void {
+    ringingAckedCallIds.delete(row.id);
     let durationSeconds = Number(row.duration_seconds || 0);
     if (nextStatus === 'ended' && row.answered_at) {
       const startMs = Date.parse(row.answered_at);
@@ -4271,6 +4274,7 @@ export function createApiRouter(): express.Router {
       callerIceCandidates,
       calleeIceCandidates,
       calleeOnline: isUserOnline(row.callee_id),
+      ringingAcked: ringingAckedCallIds.has(row.id),
       calleeHasFirebase: Boolean(peerRow?.firebase_uid),
     });
   });
@@ -4535,6 +4539,7 @@ export function createApiRouter(): express.Router {
     }
 
     const now = new Date().toISOString();
+    ringingAckedCallIds.add(row.id);
     db.prepare('UPDATE call_logs SET updated_at = ? WHERE id = ?').run(now, row.id);
     sendToUser(row.caller_id, 'call:signal', {
       callId: row.id,
@@ -4714,6 +4719,9 @@ export function createApiRouter(): express.Router {
         row.id
       );
 
+      if (isTerminal === 1) {
+        ringingAckedCallIds.delete(row.id);
+      }
       await persistCallLogToCloud(row.id);
 
       const updatedRow = db.prepare('SELECT * FROM call_logs WHERE id = ?').get(row.id) as CallLogRow;

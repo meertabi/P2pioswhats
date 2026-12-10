@@ -320,7 +320,7 @@ export function ChatWorkspace({
   const [openingSavedChat, setOpeningSavedChat] = useState(false);
 
   const [composerText, setComposerText] = useState('');
-  const composerInputRef = useRef<HTMLInputElement | null>(null);
+  const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
   const [replyTo, setReplyTo] = useState<EncryptedMessage | null>(null);
   const [editingMsg, setEditingMsg] = useState<EncryptedMessage | null>(null);
   const [emojiOpen, setEmojiOpen] = useState(false);
@@ -2003,6 +2003,20 @@ export function ChatWorkspace({
     });
     return unsub;
   }, [subscribeWs]);
+
+  const adjustComposerHeight = useCallback(() => {
+    const el = composerInputRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    const maxHeight = 144;
+    const nextHeight = Math.min(el.scrollHeight, maxHeight);
+    el.style.height = `${Math.max(32, nextHeight)}px`;
+    el.style.overflowY = el.scrollHeight > maxHeight ? 'auto' : 'hidden';
+  }, []);
+
+  useEffect(() => {
+    adjustComposerHeight();
+  }, [composerText, activeConversationId, adjustComposerHeight]);
 
   // Real-time Supabase Realtime subscription (dynamically loaded only when Supabase is explicitly enabled)
   const handleTypingChange = (val: string) => {
@@ -5370,7 +5384,7 @@ export function ChatWorkspace({
               >
                 {/* Emoji Picker Popover */}
                 {emojiOpen && (
-                  <div className="absolute bottom-16 left-3 z-30">
+                  <div className="absolute bottom-full mb-2 left-3 z-30">
                     <EmojiPicker
                       onSelect={(em) => {
                         const input = composerInputRef.current;
@@ -5569,7 +5583,7 @@ export function ChatWorkspace({
                     <span>You&apos;re offline. Messages can&apos;t be sent right now.</span>
                   </div>
                 ) : (
-                  <form onSubmit={handleSendMessage} className="flex items-center gap-2">
+                  <form onSubmit={handleSendMessage} className="flex items-end gap-2">
                     {platformStatus?.attachmentsEnabled !== false && (
                       <>
                         <input
@@ -5594,13 +5608,24 @@ export function ChatWorkspace({
                       </>
                     )}
 
-                    <div className="flex-1 flex items-center gap-1 rounded-full ios-glass-pill pl-4 pr-1.5 py-1 min-h-[42px]">
-                      <input
+                    <div className="flex-1 flex items-end gap-1 rounded-[22px] ios-glass-pill pl-4 pr-1.5 py-1 min-h-[42px]">
+                      <textarea
                         ref={composerInputRef}
                         data-buddy-composer="true"
-                        type="text"
+                        rows={1}
                         value={composerText}
                         onChange={(e) => handleTypingChange(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                            const isCoarsePointer =
+                              typeof window !== 'undefined' &&
+                              window.matchMedia?.('(pointer: coarse)').matches;
+                            if (!isCoarsePointer) {
+                              e.preventDefault();
+                              e.currentTarget.form?.requestSubmit();
+                            }
+                          }
+                        }}
                         placeholder={
                           pendingFile
                             ? 'Add an optional encrypted caption...'
@@ -5608,13 +5633,13 @@ export function ChatWorkspace({
                               ? 'Write a note or saved message...'
                               : 'Message'
                         }
-                        className="flex-1 bg-transparent text-sm text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none min-w-0"
+                        className="flex-1 bg-transparent text-sm leading-[22px] text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none min-w-0 resize-none py-[5px] max-h-[144px]"
                       />
                       <button
                         type="button"
                         onClick={() => setEmojiOpen((v) => !v)}
                         aria-label="Toggle emoji picker"
-                        className="w-8 h-8 rounded-full text-slate-500 dark:text-zinc-300 hover:bg-black/[0.06] dark:hover:bg-white/[0.1] flex items-center justify-center shrink-0"
+                        className="w-8 h-8 mb-[1px] rounded-full text-slate-500 dark:text-zinc-300 hover:bg-black/[0.06] dark:hover:bg-white/[0.1] flex items-center justify-center shrink-0"
                       >
                         <Smile className="w-[18px] h-[18px]" />
                       </button>
