@@ -248,6 +248,12 @@ export async function startMikoVoiceCallSession(params: {
 
   const activeSources = new Set<AudioBufferSourceNode>();
   let nextStartTime = 0;
+  let jitterLeadS = 0.4;
+  let pendingAudio: Float32Array[] = [];
+  let pendingSamples = 0;
+  let pendingTimer: ReturnType<typeof setTimeout> | null = null;
+  let carryByte: number | null = null;
+  let turnHadAudio = false;
   let captionSeq = 0;
 
   const stopAllPlayback = () => {
@@ -265,6 +271,106 @@ export async function startMikoVoiceCallSession(params: {
     }
     activeSources.clear();
     nextStartTime = 0;
+    pendingAudio = [];
+    pendingSamples = 0;
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      pendingTimer = null;
+    }
+    carryByte = null;
+    turnHadAudio = false;
+  };
+
+  // Languages spoken with the Japanese voice use the "English" pitch slider.
+  const AYUMI_VOICE_LANGS = new Set(['en', 'ur', 'hi', 'pa', 'ja']);
+  const currentPitch = () => (AYUMI_VOICE_LANGS.has(currentLang) ? pitchEn : pitchOther);
+
+  const scheduleSamples = (samples: Float32Array, startAt: number): number => {
+    if (!playbackCtx) return startAt;
+    const pitch = currentPitch();
+    const audioBuffer = playbackCtx.createBuffer(1, samples.length, 24000);
+    audioBuffer.getChannelData(0).set(samples);
+    const src = playbackCtx.createBufferSource();
+    src.buffer = audioBuffer;
+    src.playbackRate.value = pitch;
+    src.connect(playbackCtx.destination);
+    src.start(startAt);
+    activeSources.add(src);
+    src.onended = () => {
+      activeSources.delete(src);
+      try {
+        src.disconnect();
+      } catch {
+        // ignore
+      }
+    };
+    return startAt + audioBuffer.duration / pitch;
+  };
+
+  const flushPendingAudio = () => {
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      pendingTimer = null;
+    }
+    if (!playbackCtx || pendingSamples === 0) return;
+    const merged = new Float32Array(pendingSamples);
+    let offset = 0;
+    for (const part of pendingAudio) {
+      merged.set(part, offset);
+      offset += part.length;
+    }
+    pendingAudio = [];
+    pendingSamples = 0;
+    const startAt = Math.max(playbackCtx.currentTime + 0.02, nextStartTime);
+    nextStartTime = scheduleSamples(merged, startAt);
+  };
+
+  // Jitter buffer. Audio arrives from Deepgram at roughly real-time speed, but we play it slightly
+  // faster (pitch > 1), and the phone's network/CPU can pause for a moment. Without a cushion the queue
+  // runs dry mid-word and Miko stutters ("hel..lo i a..m mi..ko"). So at the start of every reply (and
+  // after any underrun) we collect jitterLeadS seconds of audio first, then play it smoothly.
+  const enqueueAgentAudio = (data: ArrayBuffer) => {
+    if (!playbackCtx) return;
+    let bytes = new Uint8Array(data);
+    if (carryByte !== null) {
+      const joined = new Uint8Array(bytes.length + 1);
+      joined[0] = carryByte;
+      joined.set(bytes, 1);
+      bytes = joined;
+      carryByte = null;
+    }
+    if (bytes.length % 2 === 1) {
+      carryByte = bytes[bytes.length - 1];
+      bytes = bytes.subarray(0, bytes.length - 1);
+    }
+    const count = bytes.length >> 1;
+    if (count === 0) return;
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+    const samples = new Float32Array(count);
+    for (let i = 0; i < count; i++) {
+      samples[i] = view.getInt16(i * 2, true) / 32768;
+    }
+
+    const stillQueuedS = nextStartTime - playbackCtx.currentTime;
+    if (pendingSamples === 0 && stillQueuedS > 0.005) {
+      // Healthy: append right after the audio that is already scheduled.
+      nextStartTime = scheduleSamples(samples, nextStartTime);
+      turnHadAudio = true;
+      return;
+    }
+    if (pendingSamples === 0 && turnHadAudio) {
+      // The queue ran dry in the middle of a reply: use a bigger cushion for the rest of the call (max 1 s).
+      jitterLeadS = Math.min(1.0, jitterLeadS + 0.15);
+    }
+    pendingAudio.push(samples);
+    pendingSamples += count;
+    turnHadAudio = true;
+    if (pendingSamples / 24000 >= jitterLeadS) {
+      flushPendingAudio();
+    } else if (!pendingTimer) {
+      // Very short replies may never reach the cushion size; play them shortly anyway.
+      pendingTimer = setTimeout(flushPendingAudio, Math.round(jitterLeadS * 1000) + 150);
+    }
   };
 
   const cleanup = () => {
@@ -431,7 +537,13 @@ export async function startMikoVoiceCallSession(params: {
     // Connect WebSocket via relative host only
     const wsProtocol = window.location.protocol === 'https:' ? 'wss://' : 'ws://';
     const uiLang = encodeURIComponent((navigator.language || 'en').slice(0, 8));
-    const wsUrl = `${wsProtocol}${window.location.host}/ws/miko-call?token=${encodeURIComponent(token)}&lang=${uiLang}`;
+    let userTz = '';
+    try {
+      userTz = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+    } catch {
+      userTz = '';
+    }
+    const wsUrl = `${wsProtocol}${window.location.host}/ws/miko-call?token=${encodeURIComponent(token)}&lang=${uiLang}&tz=${encodeURIComponent(userTz)}`;
     ws = new WebSocket(wsUrl);
     ws.binaryType = 'arraybuffer';
 
@@ -439,39 +551,7 @@ export async function startMikoVoiceCallSession(params: {
       if (cleanedUp) return;
 
       if (evt.data instanceof ArrayBuffer) {
-        if (!playbackCtx) return;
-        const view = new DataView(evt.data);
-        const sampleCount = Math.floor(evt.data.byteLength / 2);
-        if (sampleCount <= 0) return;
-
-        const floatData = new Float32Array(sampleCount);
-        for (let i = 0; i < sampleCount; i++) {
-          floatData[i] = view.getInt16(i * 2, true) / 32768;
-        }
-
-        const audioBuffer = playbackCtx.createBuffer(1, sampleCount, 24000);
-        audioBuffer.getChannelData(0).set(floatData);
-
-        const pitch = currentLang === 'en' ? pitchEn : pitchOther;
-        const src = playbackCtx.createBufferSource();
-        src.buffer = audioBuffer;
-        src.playbackRate.value = pitch;
-        src.connect(playbackCtx.destination);
-
-        const nowTime = playbackCtx.currentTime;
-        const startAt = Math.max(nowTime, nextStartTime);
-        src.start(startAt);
-        nextStartTime = startAt + audioBuffer.duration / pitch;
-
-        activeSources.add(src);
-        src.onended = () => {
-          activeSources.delete(src);
-          try {
-            src.disconnect();
-          } catch {
-            // ignore
-          }
-        };
+        enqueueAgentAudio(evt.data);
         return;
       }
 
@@ -521,11 +601,15 @@ export async function startMikoVoiceCallSession(params: {
       }
 
       if (type === 'AgentStartedSpeaking') {
+        turnHadAudio = false;
         callbacks.onStateChange?.('speaking');
         return;
       }
 
       if (type === 'AgentAudioDone') {
+        // All audio of this reply has arrived: play whatever is still waiting in the cushion.
+        flushPendingAudio();
+        turnHadAudio = false;
         callbacks.onStateChange?.('listening');
         return;
       }
