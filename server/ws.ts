@@ -239,8 +239,15 @@ export function attachWebSocketServer(server: HttpServer): void {
                 .prepare("SELECT id, caller_id, status FROM call_logs WHERE id = ? AND status IN ('ringing', 'accepted')")
                 .get(callId) as { id: string; caller_id: string; status: string } | undefined;
               if (callRow && callRow.caller_id === userId) {
+                const offerObj =
+                  typeof signalPayload.sdp === 'object' && signalPayload.sdp !== null
+                    ? signalPayload.sdp
+                    : {
+                        type: typeof signalPayload.type === 'string' ? signalPayload.type : 'offer',
+                        sdp: String(signalPayload.sdp),
+                      };
                 db.prepare('UPDATE call_logs SET offer_sdp = ?, updated_at = ? WHERE id = ?').run(
-                  JSON.stringify(signalPayload.sdp),
+                  JSON.stringify(offerObj),
                   new Date().toISOString(),
                   callId
                 );
@@ -252,13 +259,44 @@ export function attachWebSocketServer(server: HttpServer): void {
           } else if (signalType === 'ice-candidate' && signalPayload.candidate) {
             try {
               const callRow = db
-                .prepare("SELECT id, caller_id, caller_ice_json FROM call_logs WHERE id = ? AND status IN ('ringing', 'accepted')")
-                .get(callId) as { id: string; caller_id: string; caller_ice_json: string | null } | undefined;
-              if (callRow && callRow.caller_id === userId) {
-                const existingIce: unknown[] = callRow.caller_ice_json ? JSON.parse(callRow.caller_ice_json) : [];
-                if (Array.isArray(existingIce) && existingIce.length < 30) {
+                .prepare(
+                  "SELECT id, caller_id, callee_id, caller_ice_json, callee_ice_json FROM call_logs WHERE id = ? AND status IN ('ringing', 'accepted')"
+                )
+                .get(callId) as
+                | {
+                    id: string;
+                    caller_id: string;
+                    callee_id: string;
+                    caller_ice_json: string | null;
+                    callee_ice_json: string | null;
+                  }
+                | undefined;
+              if (callRow && (callRow.caller_id === userId || callRow.callee_id === userId)) {
+                const isCallerCand = callRow.caller_id === userId;
+                const rawJson = isCallerCand ? callRow.caller_ice_json : callRow.callee_ice_json;
+                let existingIce: unknown[] = [];
+                if (rawJson) {
+                  try {
+                    const parsed = JSON.parse(rawJson);
+                    if (Array.isArray(parsed)) existingIce = parsed;
+                  } catch {
+                    existingIce = [];
+                  }
+                }
+                const candObj = signalPayload.candidate as {
+                  candidate?: string;
+                  sdpMid?: string;
+                  sdpMLineIndex?: number;
+                };
+                const candKey = `${candObj.candidate || ''}|${candObj.sdpMid || ''}|${candObj.sdpMLineIndex ?? ''}`;
+                const alreadyExists = existingIce.some((c) => {
+                  const item = c as { candidate?: string; sdpMid?: string; sdpMLineIndex?: number };
+                  return `${item.candidate || ''}|${item.sdpMid || ''}|${item.sdpMLineIndex ?? ''}` === candKey;
+                });
+                if (!alreadyExists && existingIce.length < 40) {
                   existingIce.push(signalPayload.candidate);
-                  db.prepare('UPDATE call_logs SET caller_ice_json = ?, updated_at = ? WHERE id = ?').run(
+                  const col = isCallerCand ? 'caller_ice_json' : 'callee_ice_json';
+                  db.prepare(`UPDATE call_logs SET ${col} = ?, updated_at = ? WHERE id = ?`).run(
                     JSON.stringify(existingIce),
                     new Date().toISOString(),
                     callId

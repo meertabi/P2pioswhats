@@ -792,7 +792,10 @@ function serializeJobSummary(row: TranslateJobRow, checkpoint?: CheckpointFile |
 // TWO-PASS LITERARY TRANSLATION ENGINE (callGemini + runWithAutoResume)
 // ============================================================================
 
-const activeJobControllers = new Map<string, { paused: boolean; cancelled: boolean; running: boolean }>();
+const activeJobControllers = new Map<
+  string,
+  { paused: boolean; cancelled: boolean; running: boolean; checkpoint?: CheckpointFile }
+>();
 
 function getHonorificInstructions(targetLanguage: SupportedLanguage): string {
   switch (targetLanguage) {
@@ -3070,7 +3073,11 @@ async function runWithAutoResume(jobId: string): Promise<void> {
   void refreshEngineConfigFromCloud().catch(() => {});
   void refreshAdminSecretsFromCloud().catch(() => {});
 
-  const controller = { paused: false, cancelled: false, running: true };
+  const controller: { paused: boolean; cancelled: boolean; running: boolean; checkpoint?: CheckpointFile } = {
+    paused: false,
+    cancelled: false,
+    running: true,
+  };
   activeJobControllers.set(jobId, controller);
 
   try {
@@ -3094,6 +3101,8 @@ async function runWithAutoResume(jobId: string): Promise<void> {
       await persistTranslateJobToCloud(jobId).catch(() => {});
       return;
     }
+
+    controller.checkpoint = checkpoint;
 
     const totalExtractableSegments = checkpoint.chapters.reduce((sum, ch) => sum + ch.segments.length, 0);
     if (totalExtractableSegments === 0) {
@@ -4070,7 +4079,8 @@ export function createTranslateRouter(): express.Router {
       res.status(404).json({ error: 'Translation job not found.' });
       return;
     }
-    const checkpoint = await readCheckpointWithCloudHydration(owned.row.id);
+    const activeCtrl = activeJobControllers.get(owned.row.id);
+    const checkpoint = activeCtrl?.checkpoint || (await readCheckpointWithCloudHydration(owned.row.id));
     const idx = Number.parseInt(req.params.chapterIndex, 10);
     if (!checkpoint || !Number.isFinite(idx) || idx < 0 || idx >= checkpoint.chapters.length) {
       res.status(404).json({ error: 'Chapter not found.' });
@@ -4080,6 +4090,7 @@ export function createTranslateRouter(): express.Router {
     res.json({
       index: chapter.index,
       title: chapter.title,
+      chapterStatus: chapter.status,
       targetLanguage: owned.row.target_language,
       segments: chapter.segments.map((s) => ({
         id: s.id,
@@ -4089,6 +4100,169 @@ export function createTranslateRouter(): express.Router {
         originalHtml: s.sourceHtml,
         translatedHtml: s.translatedHtml,
       })),
+    });
+  });
+
+  router.patch('/jobs/:jobId/chapters/:chapterIndex/segments/:segmentId', async (req, res) => {
+    const owned = await verifyJobOwnershipAsync(req, req.params.jobId);
+    if (!owned) {
+      res.status(404).json({ error: 'Translation job not found.' });
+      return;
+    }
+
+    const activeCtrl = activeJobControllers.get(owned.row.id);
+    const checkpoint = activeCtrl?.checkpoint || (await readCheckpointWithCloudHydration(owned.row.id));
+    const idx = Number.parseInt(req.params.chapterIndex, 10);
+    if (!checkpoint || !Number.isFinite(idx) || idx < 0 || idx >= checkpoint.chapters.length) {
+      res.status(404).json({ error: 'Chapter not found.' });
+      return;
+    }
+
+    const chapter = checkpoint.chapters[idx];
+    const segId = String(req.params.segmentId || '').trim();
+    const seg = chapter.segments.find((s) => s.id === segId);
+    if (!seg) {
+      res.status(404).json({ error: 'Paragraph not found.' });
+      return;
+    }
+
+    const isBookDone = owned.row.status === 'completed';
+    const isChapterDone = chapter.status === 'done';
+    if (!isBookDone && !isChapterDone && seg.translatedHtml === null) {
+      res.status(409).json({ error: 'Wait until this line or chapter finishes translating before editing.' });
+      return;
+    }
+
+    const body = (req.body || {}) as { translatedText?: unknown };
+    if (typeof body.translatedText !== 'string') {
+      res.status(400).json({ error: 'Edited translation text is required.' });
+      return;
+    }
+
+    const rawTrimmed = body.translatedText.replace(/\r\n?/g, '\n').trim();
+    if (!rawTrimmed) {
+      res.status(400).json({ error: 'Translated text cannot be empty.' });
+      return;
+    }
+
+    const escapedLines = rawTrimmed
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .split('\n')
+      .map((line) => line.trimEnd())
+      .join('<br/>');
+    const formattedHtml = sanitizeTranslatedInlineHtml(escapedLines);
+    if (!formattedHtml) {
+      res.status(400).json({ error: 'Translated text cannot be empty.' });
+      return;
+    }
+
+    seg.translatedHtml = formattedHtml;
+    delete (seg as EpubSegment).failed;
+
+    writeCheckpointAtomic(owned.row.id, checkpoint);
+    const nowIso = new Date().toISOString();
+
+    if (isBookDone) {
+      const updatedRow = persistJobProgressToDb(owned.row.id, checkpoint, {
+        status: 'completed',
+        phase: 'done',
+      });
+      persistTranslateJobToCloudBg(owned.row.id);
+
+      const jobDir = getJobDir(owned.row.id);
+      const origPath = path.resolve(jobDir, 'original.epub');
+      const outPath = path.resolve(jobDir, 'output.epub');
+
+      if (!fs.existsSync(origPath) && isCloudSqlActive()) {
+        await hydrateTranslateJobFilesFromCloud(owned.row.id, { includeOriginal: true }).catch(() => false);
+      }
+
+      if (fs.existsSync(origPath)) {
+        try {
+          const origBuf = fs.readFileSync(origPath);
+          const targetLanguage = (SUPPORTED_LANGUAGES.includes(updatedRow.target_language as SupportedLanguage)
+            ? updatedRow.target_language
+            : 'German') as SupportedLanguage;
+          const mode: TranslationMode = updatedRow.mode === 'only' ? 'only' : 'bilingual';
+          const outEpubBuf = await exportTranslatedEpub({
+            originalBuffer: origBuf,
+            opfPath: checkpoint.opfPath,
+            targetLanguage,
+            mode,
+            chapters: checkpoint.chapters,
+            translatedTitle: checkpoint.bookContext.translatedTitle,
+          });
+          const tmpOut = `${outPath}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+          fs.writeFileSync(tmpOut, outEpubBuf);
+          fs.renameSync(tmpOut, outPath);
+
+          persistTranslateJobFilesToCloudBg(owned.row.id, {
+            checkpointJson: JSON.stringify(checkpoint),
+            outputEpub: outEpubBuf,
+          });
+
+          if (isB2Configured() && updatedRow.b2_cloud_status === 'ready') {
+            const oldFileId = updatedRow.b2_file_id;
+            const oldFileName = updatedRow.b2_file_name;
+            const ownerScope = updatedRow.owner_user_id || updatedRow.owner_device_hash.slice(0, 16);
+            const cleanBase = updatedRow.file_name.replace(/\.epub$/i, '').replace(/[^\w.-]+/g, '_');
+            const objectPath = `epubs/${ownerScope}/${owned.row.id}/${cleanBase}_${targetLanguage}_${mode}.epub`;
+            void uploadBufferToB2({
+              fileName: objectPath,
+              buffer: outEpubBuf,
+              contentType: 'application/epub+zip',
+            })
+              .then((uploaded) => {
+                db.prepare(
+                  `UPDATE translate_jobs SET b2_file_id = ?, b2_file_name = ?, b2_bucket_id = ?, updated_at = ? WHERE id = ?`
+                ).run(uploaded.fileId, uploaded.fileName, uploaded.bucketId, new Date().toISOString(), owned.row.id);
+                persistTranslateJobToCloudBg(owned.row.id);
+                if (oldFileId && oldFileName && oldFileId !== uploaded.fileId) {
+                  void deleteFileVersionFromB2(oldFileId, oldFileName).catch(() => {});
+                }
+              })
+              .catch(() => {});
+          }
+        } catch (rebuildErr) {
+          console.warn(
+            `[translate-edit] EPUB rebuild warning for ${owned.row.id}:`,
+            rebuildErr instanceof Error ? rebuildErr.message : rebuildErr
+          );
+          if (fs.existsSync(outPath)) {
+            fs.rmSync(outPath, { force: true });
+          }
+          persistTranslateJobFilesToCloudBg(owned.row.id, {
+            checkpointJson: JSON.stringify(checkpoint),
+          });
+        }
+      } else {
+        if (fs.existsSync(outPath)) {
+          fs.rmSync(outPath, { force: true });
+        }
+        persistTranslateJobFilesToCloudBg(owned.row.id, {
+          checkpointJson: JSON.stringify(checkpoint),
+        });
+      }
+    } else {
+      maybeSyncCheckpointToCloud(owned.row.id, checkpoint, true);
+      db.prepare('UPDATE translate_jobs SET updated_at = ? WHERE id = ?').run(nowIso, owned.row.id);
+      if (!activeCtrl?.running) {
+        persistJobProgressToDb(owned.row.id, checkpoint, {});
+      }
+    }
+
+    res.json({
+      ok: true,
+      segment: {
+        id: seg.id,
+        index: seg.index,
+        tagName: seg.tagName,
+        originalText: seg.plainText,
+        originalHtml: seg.sourceHtml,
+        translatedHtml: seg.translatedHtml,
+      },
     });
   });
 

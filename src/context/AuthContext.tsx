@@ -692,7 +692,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         // Ignore
       }
       connectWs(restored.token);
-      await reconcileUserKeys(restored.user.id);
+      void reconcileUserKeys(restored.user.id).catch(() => {});
       return true;
     }
 

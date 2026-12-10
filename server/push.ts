@@ -479,6 +479,17 @@ export async function notifyUserIncomingCallPush(params: {
 
   const callerMeta = getCallerPushMeta(params.callerId);
   const topic = `c_${params.callId.replace(/-/g, '').slice(0, 24)}`;
+  const urlParams = new URLSearchParams({
+    callId: params.callId,
+    callerName: callerMeta.displayName.slice(0, 60),
+  });
+  if (callerMeta.username) {
+    urlParams.set('callerUsername', callerMeta.username.slice(0, 40));
+  }
+  if (callerMeta.avatarUrl && callerMeta.avatarUrl.startsWith('/') && callerMeta.avatarUrl.length <= 180) {
+    urlParams.set('callerAvatar', callerMeta.avatarUrl);
+  }
+  const incomingUrl = `/chats/${params.conversationId}?${urlParams.toString()}`;
 
   await sendPushNotificationToUser(
     params.calleeId,
@@ -487,7 +498,7 @@ export async function notifyUserIncomingCallPush(params: {
       title: callerMeta.displayName,
       body: 'Incoming voice call...',
       tag: `p2p-call-${params.callId}`,
-      url: `/chats/${params.conversationId}?callId=${encodeURIComponent(params.callId)}`,
+      url: incomingUrl,
       conversationId: params.conversationId,
       callId: params.callId,
       callerId: params.callerId,

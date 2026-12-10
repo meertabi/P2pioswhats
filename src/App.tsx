@@ -8,11 +8,19 @@ import { ThemeProvider } from './context/ThemeContext.tsx';
 import { ToastProvider, useToast } from './context/ToastContext.tsx';
 import { AuthProvider, useAuth } from './context/AuthContext.tsx';
 import { CallProvider, useCalls } from './context/CallContext.tsx';
+import { CallOverlay } from './components/CallOverlay.tsx';
+import {
+  dispatchIncomingCallIntent,
+  parseCallIntentFromUrl,
+  resolveInitialCallIntent,
+  stripCallParamsFromUrl,
+} from './lib/callIntent.ts';
 import {
   getNavigationState,
   goBack as navGoBack,
   initNavigation,
   navigateTo,
+  normalizeAppPath,
   popToOrNavigate,
   resetNavigation,
   setRootBackWarningHandler,
@@ -23,9 +31,6 @@ import { initNativeAndroidBridge } from './lib/nativeAndroid.ts';
 
 const ChatWorkspace = lazy(() =>
   import('./components/ChatWorkspace.tsx').then((m) => ({ default: m.ChatWorkspace }))
-);
-const CallOverlay = lazy(() =>
-  import('./components/CallOverlay.tsx').then((m) => ({ default: m.CallOverlay }))
 );
 const LandingPage = lazy(() =>
   import('./pages/LandingPage.tsx').then((m) => ({ default: m.LandingPage }))
@@ -86,17 +91,36 @@ function hasLoggedInSessionHint(): boolean {
 }
 
 if (typeof window !== 'undefined') {
-  if (hasLoggedInSessionHint()) {
-    void import('./components/ChatWorkspace.tsx');
-  } else {
-    void import('./pages/LandingPage.tsx');
+  const bootingIntoCall = Boolean(resolveInitialCallIntent()?.callId);
+  if (!bootingIntoCall) {
+    if (hasLoggedInSessionHint()) {
+      void import('./components/ChatWorkspace.tsx');
+    } else {
+      void import('./pages/LandingPage.tsx');
+    }
   }
 }
 
 function AppRouter() {
   const { user, initializing, platformStatus } = useAuth();
+  const { activeCall, callMinimized } = useCalls();
   const { showToast } = useToast();
   const [navSnap, setNavSnap] = useState<NavigationSnapshot>(() => initNavigation());
+
+  const isFullScreenCallActive = Boolean(activeCall && !callMinimized);
+  const [allowWorkspaceMount, setAllowWorkspaceMount] = useState<boolean>(
+    () => !Boolean(resolveInitialCallIntent()?.callId)
+  );
+
+  useEffect(() => {
+    if (!isFullScreenCallActive) {
+      setAllowWorkspaceMount(true);
+      return;
+    }
+    if (activeCall?.state === 'active') {
+      void import('./components/ChatWorkspace.tsx');
+    }
+  }, [activeCall?.state, isFullScreenCallActive]);
 
   useEffect(() => {
     setRootBackWarningHandler(() => {
@@ -151,11 +175,12 @@ function AppRouter() {
     if (
       !initializing &&
       user &&
+      !activeCall &&
       (isRootRoute || pathname === '/login' || pathname === '/register')
     ) {
       resetNavigation('/chats');
     }
-  }, [initializing, user, isRootRoute, pathname]);
+  }, [activeCall, initializing, user, isRootRoute, pathname]);
 
   const handleSelectConversation = useCallback((convId: string | null) => {
     if (convId) {
@@ -198,6 +223,9 @@ function AppRouter() {
     }
 
     if (isRootRoute) {
+      if (!allowWorkspaceMount) {
+        return <div className="min-h-[100dvh] bg-[#0B141A]" />;
+      }
       if (initializing && !user && hasLoggedInSessionHint()) {
         return <div className="min-h-[100dvh] bg-white dark:bg-black" />;
       }
@@ -214,11 +242,22 @@ function AppRouter() {
     }
 
     if (initializing && !user) {
-      return <div className="min-h-[100dvh] bg-white dark:bg-black" />;
+      return (
+        <div
+          className={`min-h-[100dvh] ${
+            !allowWorkspaceMount || isFullScreenCallActive
+              ? 'bg-[#0B141A]'
+              : 'bg-white dark:bg-black'
+          }`}
+        />
+      );
     }
 
     if (pathname === '/register') {
       if (user) {
+        if (!allowWorkspaceMount) {
+          return <div className="min-h-[100dvh] bg-[#0B141A]" />;
+        }
         return (
           <ChatWorkspace
             activeConversationId={null}
@@ -231,6 +270,9 @@ function AppRouter() {
     }
     if (pathname === '/login') {
       if (user) {
+        if (!allowWorkspaceMount) {
+          return <div className="min-h-[100dvh] bg-[#0B141A]" />;
+        }
         return (
           <ChatWorkspace
             activeConversationId={null}
@@ -253,6 +295,9 @@ function AppRouter() {
     }
 
     if (pathname === '/chats' || pathname.startsWith('/chats/')) {
+      if (!allowWorkspaceMount) {
+        return <div className="min-h-[100dvh] bg-[#0B141A]" />;
+      }
       const convId =
         pathname.startsWith('/chats/') && pathname.slice('/chats/'.length).trim().length > 0
           ? pathname.slice('/chats/'.length).split('/')[0]
@@ -344,6 +389,9 @@ function AppRouter() {
     }
 
     if (user) {
+      if (!allowWorkspaceMount) {
+        return <div className="min-h-[100dvh] bg-[#0B141A]" />;
+      }
       return (
         <ChatWorkspace
           activeConversationId={null}
@@ -375,21 +423,27 @@ function AppRouter() {
             : platformStatus?.maintenanceBanner}
         </div>
       )}
-      <Suspense fallback={<div className="min-h-[100dvh] bg-white dark:bg-black" />}>
+      <Suspense
+        fallback={
+          <div
+            className={`min-h-[100dvh] ${
+              !allowWorkspaceMount || isFullScreenCallActive
+                ? 'bg-[#0B141A]'
+                : 'bg-white dark:bg-black'
+            }`}
+          />
+        }
+      >
         {renderPage()}
       </Suspense>
     </>
   );
 }
 
-function LazyCallOverlayMount() {
+function CallOverlayMount() {
   const { activeCall } = useCalls();
   if (!activeCall) return null;
-  return (
-    <Suspense fallback={null}>
-      <CallOverlay />
-    </Suspense>
-  );
+  return <CallOverlay />;
 }
 
 export default function App() {
@@ -410,16 +464,30 @@ export default function App() {
         window.dispatchEvent(new Event('pageshow'));
       },
       onOpenUrl: (url) => {
+        let targetPath: string | null = null;
         try {
           const parsed = new URL(url, window.location.origin);
           if (parsed.origin === window.location.origin) {
-            navigateTo(`${parsed.pathname}${parsed.search}${parsed.hash}`);
+            targetPath = `${parsed.pathname}${parsed.search}${parsed.hash}`;
           }
         } catch {
           if (url.startsWith('/')) {
-            navigateTo(url);
+            targetPath = url;
           }
         }
+        if (!targetPath) return;
+
+        const callIntent = parseCallIntentFromUrl(targetPath);
+        if (callIntent) {
+          const cleanPath = normalizeAppPath(stripCallParamsFromUrl(targetPath));
+          if (cleanPath && cleanPath !== '/' && getNavigationState().currentPath !== cleanPath) {
+            navigateTo(cleanPath, { scrollTop: false });
+          }
+          dispatchIncomingCallIntent(callIntent);
+          return;
+        }
+
+        navigateTo(targetPath);
       },
     });
   }, []);
@@ -430,7 +498,7 @@ export default function App() {
         <AuthProvider>
           <CallProvider>
             <AppRouter />
-            <LazyCallOverlayMount />
+            <CallOverlayMount />
           </CallProvider>
         </AuthProvider>
       </ToastProvider>

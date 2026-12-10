@@ -161,6 +161,7 @@ interface TranslateJob {
 interface ChapterReaderData {
   index: number;
   title: string;
+  chapterStatus?: 'pending' | 'translating' | 'done' | 'error';
   targetLanguage: string;
   segments: {
     id: string;
@@ -170,6 +171,27 @@ interface ChapterReaderData {
     originalHtml: string;
     translatedHtml: string | null;
   }[];
+}
+
+function htmlToEditableText(html: string): string {
+  return html
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#(\d+);/g, (_m, dec) => {
+      const code = Number.parseInt(dec, 10);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (_m, hex) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+    })
+    .trim();
 }
 
 function formatTimer(seconds: number): string {
@@ -268,11 +290,15 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
   const [glossaryExpanded, setGlossaryExpanded] = useState(false);
   const [copiedLinkJobId, setCopiedLinkJobId] = useState<string | null>(null);
 
-  // Chapter Reader modal
+  // Chapter Reader modal + inline segment live edit
   const [readerOpen, setReaderOpen] = useState(false);
   const [readerLoading, setReaderLoading] = useState(false);
   useBackHandler('translate-reader', readerOpen, () => setReaderOpen(false));
   const [readerChapter, setReaderChapter] = useState<ChapterReaderData | null>(null);
+  const [editingSegId, setEditingSegId] = useState<string | null>(null);
+  const [editingSegText, setEditingSegText] = useState('');
+  const [savingSegEdit, setSavingSegEdit] = useState(false);
+  const editSegTextareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -664,6 +690,8 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
     setReaderOpen(true);
     setReaderLoading(true);
     setReaderChapter(null);
+    setEditingSegId(null);
+    setEditingSegText('');
     try {
       const data = await fetchJson<ChapterReaderData>(
         `/api/translate/jobs/${activeJob.id}/chapters/${chapterIndex}`
@@ -674,6 +702,78 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
       setReaderOpen(false);
     } finally {
       setReaderLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    const el = editSegTextareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.max(28, el.scrollHeight)}px`;
+  }, [editingSegId, editingSegText]);
+
+  const handleStartSegmentEdit = (seg: ChapterReaderData['segments'][number]) => {
+    if (savingSegEdit) return;
+    const initial = seg.translatedHtml ? htmlToEditableText(seg.translatedHtml) : seg.originalText;
+    setEditingSegId(seg.id);
+    setEditingSegText(initial);
+    window.requestAnimationFrame(() => {
+      const el = editSegTextareaRef.current;
+      if (el) {
+        el.style.height = 'auto';
+        el.style.height = `${Math.max(28, el.scrollHeight)}px`;
+        el.focus();
+        const len = el.value.length;
+        el.setSelectionRange(len, len);
+      }
+    });
+  };
+
+  const handleSaveSegmentEdit = async (seg: ChapterReaderData['segments'][number]) => {
+    if (!activeJob || !readerChapter || savingSegEdit) return;
+    const trimmed = editingSegText.replace(/\r\n?/g, '\n').trim();
+    if (!trimmed) {
+      showToast('Translated line cannot be empty.', 'error');
+      return;
+    }
+    const existingPlain = seg.translatedHtml ? htmlToEditableText(seg.translatedHtml) : '';
+    if (trimmed === existingPlain) {
+      setEditingSegId(null);
+      setEditingSegText('');
+      return;
+    }
+
+    setSavingSegEdit(true);
+    try {
+      const res = await fetchJson<{
+        ok: boolean;
+        segment: ChapterReaderData['segments'][number];
+      }>(
+        `/api/translate/jobs/${activeJob.id}/chapters/${readerChapter.index}/segments/${encodeURIComponent(
+          seg.id
+        )}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ translatedText: trimmed }),
+        }
+      );
+      setReaderChapter((prev) =>
+        prev
+          ? {
+              ...prev,
+              segments: prev.segments.map((item) =>
+                item.id === seg.id ? res.segment : item
+              ),
+            }
+          : prev
+      );
+      setEditingSegId(null);
+      setEditingSegText('');
+      showToast('Edit saved.', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to save edit.', 'error');
+    } finally {
+      setSavingSegEdit(false);
     }
   };
 
@@ -1577,29 +1677,94 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
                 </p>
               ) : (
                 <div className="rounded-2xl bg-white dark:bg-[#1C1C1E] border border-black/[0.05] dark:border-white/[0.08] divide-y divide-black/[0.06] dark:divide-white/[0.07] overflow-hidden">
-                  {readerChapter.segments.map((seg) => (
-                    <div key={seg.id} className="p-4 sm:p-5 space-y-2">
-                      <p className="text-sm text-slate-600 dark:text-zinc-400 leading-relaxed">
-                        {seg.originalText}
-                      </p>
-                      {seg.translatedHtml ? (
-                        <p
-                          dir={readerChapter.targetLanguage === 'Urdu' ? 'rtl' : 'ltr'}
-                          className={`text-sm sm:text-base font-medium text-slate-900 dark:text-white ${
-                            readerChapter.targetLanguage === 'Urdu' ? 'leading-[2]' : 'leading-relaxed'
-                          }`}
-                        >
-                          {seg.translatedHtml.replace(/<[^>]+>/g, '')}
+                  {readerChapter.segments.map((seg) => {
+                    const isRtl = readerChapter.targetLanguage === 'Urdu';
+                    const canEditLine =
+                      activeJob?.status === 'completed' ||
+                      readerChapter.chapterStatus === 'done' ||
+                      Boolean(seg.translatedHtml);
+                    const isEditingThis = editingSegId === seg.id;
+                    return (
+                      <div key={seg.id} className="p-4 sm:p-5 space-y-2">
+                        <p className="text-sm text-slate-600 dark:text-zinc-400 leading-relaxed">
+                          {seg.originalText}
                         </p>
-                      ) : (
-                        <p className="text-xs italic text-slate-400 dark:text-zinc-500">
-                          {activeJob?.status === 'completed'
-                            ? 'Original text preserved for this paragraph.'
-                            : 'Not yet translated.'}
-                        </p>
-                      )}
-                    </div>
-                  ))}
+                        {isEditingThis ? (
+                          <div
+                            dir={isRtl ? 'rtl' : 'ltr'}
+                            className="flex items-end gap-2"
+                          >
+                            <textarea
+                              ref={editSegTextareaRef}
+                              rows={1}
+                              value={editingSegText}
+                              disabled={savingSegEdit}
+                              onChange={(e) => setEditingSegText(e.target.value)}
+                              onInput={(e) => {
+                                const el = e.currentTarget;
+                                el.style.height = 'auto';
+                                el.style.height = `${Math.max(28, el.scrollHeight)}px`;
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Escape') {
+                                  e.stopPropagation();
+                                  setEditingSegId(null);
+                                  setEditingSegText('');
+                                } else if (
+                                  e.key === 'Enter' &&
+                                  !e.shiftKey &&
+                                  !e.nativeEvent.isComposing
+                                ) {
+                                  const isCoarsePointer =
+                                    typeof window !== 'undefined' &&
+                                    window.matchMedia?.('(pointer: coarse)').matches;
+                                  if (!isCoarsePointer) {
+                                    e.preventDefault();
+                                    void handleSaveSegmentEdit(seg);
+                                  }
+                                }
+                              }}
+                              className={`flex-1 min-w-0 bg-transparent text-sm sm:text-base font-medium text-slate-900 dark:text-white border-b border-[#21C063]/70 focus:border-[#21C063] focus:outline-none resize-none pb-0.5 ${
+                                isRtl ? 'leading-[2]' : 'leading-relaxed'
+                              }`}
+                            />
+                            <button
+                              type="button"
+                              disabled={savingSegEdit || !editingSegText.trim()}
+                              onClick={() => void handleSaveSegmentEdit(seg)}
+                              aria-label="Save edited line"
+                              title="Save edit"
+                              className="w-7 h-7 mb-1 rounded-full bg-[#21C063] hover:bg-[#1bb059] disabled:opacity-50 text-white flex items-center justify-center shrink-0 active:scale-95 transition-transform"
+                            >
+                              {savingSegEdit ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Check className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          </div>
+                        ) : seg.translatedHtml ? (
+                          <p
+                            dir={isRtl ? 'rtl' : 'ltr'}
+                            onClick={
+                              canEditLine ? () => handleStartSegmentEdit(seg) : undefined
+                            }
+                            className={`text-sm sm:text-base font-medium text-slate-900 dark:text-white whitespace-pre-line ${
+                              isRtl ? 'leading-[2]' : 'leading-relaxed'
+                            } ${canEditLine ? 'cursor-text' : ''}`}
+                          >
+                            {htmlToEditableText(seg.translatedHtml)}
+                          </p>
+                        ) : (
+                          <p className="text-xs italic text-slate-400 dark:text-zinc-500">
+                            {activeJob?.status === 'completed'
+                              ? 'Original text preserved for this paragraph.'
+                              : 'Not yet translated.'}
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>

@@ -50,8 +50,39 @@ self.addEventListener('push', (event) => {
         (c) => c.visibilityState === 'visible' && c.focused
       );
 
-      // When user is actively looking at the app, foreground WebSocket & CallOverlay handle calls
+      // When user is actively looking at the app, notify foreground window via postMessage as a WS backup
       if (type === 'incoming_call' && focusedVisibleClients.length > 0) {
+        const callerName = payload.callerName || payload.title || 'Incoming voice call';
+        const callerUsername = payload.callerUsername || null;
+        const callerAvatarUrl =
+          typeof payload.callerAvatarUrl === 'string' && payload.callerAvatarUrl.startsWith('/')
+            ? payload.callerAvatarUrl
+            : null;
+        const callParams = new URLSearchParams();
+        if (payload.callId) callParams.set('callId', payload.callId);
+        callParams.set('callerName', callerName.slice(0, 60));
+        if (callerUsername) callParams.set('callerUsername', String(callerUsername).slice(0, 40));
+        if (callerAvatarUrl && callerAvatarUrl.length <= 180) callParams.set('callerAvatar', callerAvatarUrl);
+        const callUrl = payload.callId
+          ? `/chats/${payload.conversationId || ''}?${callParams.toString()}`
+          : targetUrl;
+
+        for (const client of focusedVisibleClients) {
+          try {
+            client.postMessage({
+              type: 'p2p:incoming-call',
+              callId: payload.callId || null,
+              conversationId: payload.conversationId || null,
+              callerName,
+              callerUsername,
+              callerAvatarUrl,
+              callAction: 'open',
+              url: callUrl,
+            });
+          } catch {
+            // Ignore detached client
+          }
+        }
         return;
       }
 
@@ -88,8 +119,15 @@ self.addEventListener('push', (event) => {
           typeof payload.callerAvatarUrl === 'string' && payload.callerAvatarUrl.startsWith('/')
             ? payload.callerAvatarUrl
             : '/pwa-192x192.png';
+        const callParams = new URLSearchParams();
+        if (payload.callId) callParams.set('callId', payload.callId);
+        callParams.set('callerName', callerName.slice(0, 60));
+        if (payload.callerUsername) callParams.set('callerUsername', String(payload.callerUsername).slice(0, 40));
+        if (callerIcon !== '/pwa-192x192.png' && callerIcon.length <= 180) {
+          callParams.set('callerAvatar', callerIcon);
+        }
         const callUrl = payload.callId
-          ? `/chats/${payload.conversationId || ''}?callId=${encodeURIComponent(payload.callId)}`
+          ? `/chats/${payload.conversationId || ''}?${callParams.toString()}`
           : targetUrl;
         await self.registration.showNotification(`${callerName}${callerHandle}`, {
           body: 'Incoming voice call · End-to-end encrypted audio',
@@ -108,6 +146,9 @@ self.addEventListener('push', (event) => {
             type: 'incoming_call',
             callId: payload.callId || null,
             conversationId: payload.conversationId || null,
+            callerName,
+            callerUsername: payload.callerUsername || null,
+            callerAvatarUrl: callerIcon !== '/pwa-192x192.png' ? callerIcon : null,
             url: callUrl,
           },
         });
@@ -246,6 +287,9 @@ self.addEventListener('notificationclick', (event) => {
                 type: 'p2p:incoming-call',
                 callId,
                 conversationId,
+                callerName: data.callerName || null,
+                callerUsername: data.callerUsername || null,
+                callerAvatarUrl: data.callerAvatarUrl || null,
                 callAction,
                 url: finalUrl,
               });

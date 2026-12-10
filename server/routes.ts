@@ -4212,7 +4212,22 @@ export function createApiRouter(): express.Router {
       .get(req.userId!, req.userId!) as CallLogRow | undefined;
 
     if (!row) {
-      res.json({ call: null });
+      const requestedCallId =
+        typeof req.query.callId === 'string' && req.query.callId.trim()
+          ? req.query.callId.trim()
+          : null;
+      let endedCallStatus: string | null = null;
+      if (requestedCallId) {
+        const endedRow = db
+          .prepare(
+            'SELECT status FROM call_logs WHERE id = ? AND (caller_id = ? OR callee_id = ?)'
+          )
+          .get(requestedCallId, req.userId!, req.userId!) as { status?: string } | undefined;
+        if (endedRow?.status) {
+          endedCallStatus = endedRow.status;
+        }
+      }
+      res.json({ call: null, endedCallStatus });
       return;
     }
 
@@ -4229,7 +4244,12 @@ export function createApiRouter(): express.Router {
     let offerSdp: unknown = null;
     if (row.offer_sdp) {
       try {
-        offerSdp = JSON.parse(row.offer_sdp);
+        const parsedOffer = JSON.parse(row.offer_sdp);
+        if (typeof parsedOffer === 'string' && parsedOffer.trim()) {
+          offerSdp = { type: 'offer', sdp: parsedOffer };
+        } else {
+          offerSdp = parsedOffer;
+        }
       } catch {
         offerSdp = null;
       }
@@ -4297,7 +4317,7 @@ export function createApiRouter(): express.Router {
           return;
         }
 
-        const { conversationId, callType, signalingMode, firestoreCallId } =
+        const { conversationId, callType, signalingMode, firestoreCallId, offerSdp, iceCandidates } =
           (req.body || {}) as Record<string, unknown>;
 
         if (callType !== undefined && callType !== 'audio') {
@@ -4418,13 +4438,46 @@ export function createApiRouter(): express.Router {
             ? firestoreCallId.trim()
             : null;
 
+        let initialOfferJson: string | null = null;
+        let parsedInitialOffer: { type?: string; sdp?: string } | null = null;
+        if (offerSdp && typeof offerSdp === 'object') {
+          const maybeOffer = offerSdp as { type?: unknown; sdp?: unknown };
+          if (typeof maybeOffer.sdp === 'string' && maybeOffer.sdp.trim()) {
+            parsedInitialOffer = {
+              type: typeof maybeOffer.type === 'string' ? maybeOffer.type : 'offer',
+              sdp: maybeOffer.sdp,
+            };
+            initialOfferJson = JSON.stringify(parsedInitialOffer);
+          }
+        }
+        const initialCallerIce: unknown[] = [];
+        if (Array.isArray(iceCandidates)) {
+          for (const c of iceCandidates) {
+            if (c && typeof c === 'object' && initialCallerIce.length < 40) {
+              initialCallerIce.push(c);
+            }
+          }
+        }
+
         const callId = crypto.randomUUID();
         db.prepare(
           `INSERT INTO call_logs (
             id, conversation_id, caller_id, callee_id, call_type, status,
-            signaling_mode, firestore_call_id, started_at, answered_at, ended_at, duration_seconds, updated_at
-          ) VALUES (?, ?, ?, ?, 'audio', 'ringing', ?, ?, ?, NULL, NULL, 0, ?)`
-        ).run(callId, convId, req.userId!, calleeProfile.id, finalSignalingMode, cleanFirestoreCallId, now, now);
+            signaling_mode, firestore_call_id, offer_sdp, caller_ice_json,
+            started_at, answered_at, ended_at, duration_seconds, updated_at
+          ) VALUES (?, ?, ?, ?, 'audio', 'ringing', ?, ?, ?, ?, ?, NULL, NULL, 0, ?)`
+        ).run(
+          callId,
+          convId,
+          req.userId!,
+          calleeProfile.id,
+          finalSignalingMode,
+          cleanFirestoreCallId,
+          initialOfferJson,
+          initialCallerIce.length > 0 ? JSON.stringify(initialCallerIce) : null,
+          now,
+          now
+        );
 
         await persistCallLogToCloud(callId);
 
@@ -4441,6 +4494,8 @@ export function createApiRouter(): express.Router {
         sendToUser(calleeProfile.id, 'call:incoming', {
           call: serializeCallLog(createdRow, calleeProfile.id),
           caller: callerPeerInfo,
+          ...(parsedInitialOffer ? { offerSdp: parsedInitialOffer } : {}),
+          ...(initialCallerIce.length > 0 ? { callerIceCandidates: initialCallerIce } : {}),
         });
         sendToUser(req.userId!, 'call:status', {
           call: serializeCallLog(createdRow, req.userId!),

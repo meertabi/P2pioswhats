@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Lock,
   Maximize2,
@@ -17,12 +17,15 @@ import {
 } from 'lucide-react';
 import { useCalls } from '../context/CallContext.tsx';
 import { formatCallDuration } from '../lib/callHelpers.ts';
+import { popOverlay, pushOverlay } from '../lib/navigation.ts';
 import { Avatar } from './Avatar.tsx';
 import { VerifiedBadge } from './VerifiedBadge.tsx';
 
 export function CallOverlay() {
   const {
     activeCall,
+    callMinimized,
+    setCallMinimized,
     speakerSupported,
     acceptIncomingCall,
     rejectIncomingCall,
@@ -31,8 +34,24 @@ export function CallOverlay() {
     toggleSpeaker,
   } = useCalls();
 
-  const [minimized, setMinimized] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
+
+  useEffect(() => {
+    setMoreOpen(false);
+  }, [activeCall?.callId]);
+
+  useEffect(() => {
+    if (!activeCall || callMinimized || activeCall.state === 'incoming') {
+      popOverlay('p2p-active-call');
+      return;
+    }
+    pushOverlay('p2p-active-call', () => {
+      setCallMinimized(true);
+    });
+    return () => {
+      popOverlay('p2p-active-call');
+    };
+  }, [activeCall?.callId, activeCall?.state, callMinimized, setCallMinimized]);
 
   if (!activeCall) return null;
 
@@ -80,7 +99,9 @@ export function CallOverlay() {
             </h2>
             <VerifiedBadge badge={activeCall.peer.verificationBadge} size="sm" />
           </div>
-          <p className="text-xs text-slate-400 mt-0.5 truncate">@{activeCall.peer.username}</p>
+          {activeCall.peer.username ? (
+            <p className="text-xs text-slate-400 mt-0.5 truncate">@{activeCall.peer.username}</p>
+          ) : null}
           <p className="text-sm text-emerald-300 font-medium mt-1.5 inline-flex items-center gap-1.5">
             <PhoneIncoming className="w-3.5 h-3.5 animate-pulse" />
             {statusText}
@@ -144,7 +165,7 @@ export function CallOverlay() {
   }
 
   // Minimized floating call pill (lets user continue browsing chats while talking)
-  if (minimized) {
+  if (callMinimized) {
     return (
       <div
         role="dialog"
@@ -153,7 +174,7 @@ export function CallOverlay() {
       >
         <button
           type="button"
-          onClick={() => setMinimized(false)}
+          onClick={() => setCallMinimized(false)}
           className="flex items-center gap-2.5 min-w-0 flex-1 text-left"
           aria-label="Expand voice call screen"
         >
@@ -182,7 +203,7 @@ export function CallOverlay() {
 
         <button
           type="button"
-          onClick={() => setMinimized(false)}
+          onClick={() => setCallMinimized(false)}
           aria-label="Expand call"
           className="p-2 rounded-full bg-white/10 hover:bg-white/15 min-h-[40px] min-w-[40px] flex items-center justify-center"
         >
@@ -213,7 +234,7 @@ export function CallOverlay() {
       <div className="px-4 sm:px-6 pt-4 flex items-start justify-between gap-3">
         <button
           type="button"
-          onClick={() => setMinimized(true)}
+          onClick={() => setCallMinimized(true)}
           aria-label="Minimize call screen"
           className="w-11 h-11 rounded-full bg-white/10 hover:bg-white/15 backdrop-blur-md flex items-center justify-center text-white transition-colors"
         >
