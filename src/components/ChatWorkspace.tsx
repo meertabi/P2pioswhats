@@ -2004,19 +2004,52 @@ export function ChatWorkspace({
     return unsub;
   }, [subscribeWs]);
 
-  const adjustComposerHeight = useCallback(() => {
-    const el = composerInputRef.current;
+  const adjustComposerHeight = useCallback((targetEl?: HTMLTextAreaElement | null) => {
+    const el = targetEl ?? composerInputRef.current;
     if (!el) return;
+    el.style.overflowY = 'hidden';
     el.style.height = 'auto';
-    const maxHeight = 144;
-    const nextHeight = Math.min(el.scrollHeight, maxHeight);
-    el.style.height = `${Math.max(32, nextHeight)}px`;
-    el.style.overflowY = el.scrollHeight > maxHeight ? 'auto' : 'hidden';
+    const maxHeight = 176;
+    const scrollHeight = el.scrollHeight;
+    const nextHeight = Math.min(Math.max(32, scrollHeight), maxHeight);
+    el.style.height = `${nextHeight}px`;
+    el.style.overflowY = scrollHeight > maxHeight ? 'auto' : 'hidden';
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     adjustComposerHeight();
-  }, [composerText, activeConversationId, adjustComposerHeight]);
+  }, [
+    composerText,
+    activeConversationId,
+    activeConversation?.id,
+    activeConversation?.isBlocked,
+    isOffline,
+    platformStatus?.messagingEnabled,
+    sidebarTab,
+    adjustComposerHeight,
+  ]);
+
+  useEffect(() => {
+    const el = composerInputRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    let lastWidth = el.clientWidth;
+    const observer = new ResizeObserver((entries) => {
+      const width = entries[0]?.contentRect?.width ?? el.clientWidth;
+      if (Math.abs(width - lastWidth) >= 1) {
+        lastWidth = width;
+        adjustComposerHeight(el);
+      }
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [
+    activeConversation?.id,
+    activeConversation?.isBlocked,
+    isOffline,
+    platformStatus?.messagingEnabled,
+    sidebarTab,
+    adjustComposerHeight,
+  ]);
 
   // Real-time Supabase Realtime subscription (dynamically loaded only when Supabase is explicitly enabled)
   const handleTypingChange = (val: string) => {
@@ -4644,7 +4677,7 @@ export function ChatWorkspace({
           activeConversationId || (isDesktopViewport && sidebarTab === 'translate')
             ? 'flex'
             : 'hidden md:flex'
-        } flex-1 flex-col min-w-0 ${
+        } flex-1 flex-col min-w-0 min-h-0 ${
           isDesktopViewport && sidebarTab === 'translate'
             ? 'bg-[#F2F2F7] dark:bg-black'
             : activeConversation?.chatTheme && activeConversation.chatTheme !== 'default'
@@ -5155,7 +5188,7 @@ export function ChatWorkspace({
             {/* Messages Scroll Area */}
             <div
               ref={messagesScrollRef}
-              className="flex-1 overflow-y-auto px-3 sm:px-6 py-3 p2p-scroll"
+              className="flex-1 min-h-0 overflow-y-auto px-3 sm:px-6 py-3 p2p-scroll"
             >
               {hasMoreOlder && !msgSearchQuery && (
                 <div className="flex justify-center pb-3">
@@ -5608,13 +5641,14 @@ export function ChatWorkspace({
                       </>
                     )}
 
-                    <div className="flex-1 flex items-end gap-1 rounded-[22px] ios-glass-pill pl-4 pr-1.5 py-1 min-h-[42px]">
+                    <div className="flex-1 min-w-0 flex items-end gap-1 rounded-[22px] ios-glass-pill pl-4 pr-1.5 py-1 min-h-[42px]">
                       <textarea
                         ref={composerInputRef}
                         data-buddy-composer="true"
                         rows={1}
                         value={composerText}
                         onChange={(e) => handleTypingChange(e.target.value)}
+                        onInput={(e) => adjustComposerHeight(e.currentTarget)}
                         onKeyDown={(e) => {
                           if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                             const isCoarsePointer =
@@ -5633,7 +5667,7 @@ export function ChatWorkspace({
                               ? 'Write a note or saved message...'
                               : 'Message'
                         }
-                        className="flex-1 bg-transparent text-sm leading-[22px] text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none min-w-0 resize-none py-[5px] max-h-[144px]"
+                        className="flex-1 min-w-0 w-full bg-transparent text-[16px] md:text-sm leading-[22px] text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none resize-none py-[5px] min-h-[32px] max-h-[176px] box-border break-words whitespace-pre-wrap p2p-scroll"
                       />
                       <button
                         type="button"

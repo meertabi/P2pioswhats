@@ -390,7 +390,10 @@ export function P2PBuddyChitanda({ adminEnabled, suspended = false }: P2PBuddyCh
       return composerGeoCacheRef.current.geo;
     }
     const bar = document.querySelector('[data-buddy-composer-bar="true"]') as HTMLElement | null;
-    const input = document.querySelector('[data-buddy-composer="true"]') as HTMLInputElement | null;
+    const input = document.querySelector('[data-buddy-composer="true"]') as
+      | HTMLTextAreaElement
+      | HTMLInputElement
+      | null;
     if (!bar || !input) {
       composerGeoCacheRef.current = { geo: null, at: now };
       return null;
