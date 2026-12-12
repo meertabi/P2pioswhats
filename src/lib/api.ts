@@ -19,10 +19,36 @@ export function getAdminToken(): string | null {
 
 export class ApiError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  retryAfterSec: number | null;
+  constructor(message: string, status: number, retryAfterSec: number | null = null) {
     super(message);
     this.status = status;
+    this.retryAfterSec = retryAfterSec;
   }
+}
+
+export function parseRetryAfterHeader(raw: string | null | undefined): number | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const secs = Number(trimmed);
+  if (Number.isFinite(secs) && secs >= 0) {
+    return Math.max(1, Math.ceil(secs));
+  }
+  const ts = Date.parse(trimmed);
+  if (Number.isFinite(ts)) {
+    return Math.max(1, Math.ceil((ts - Date.now()) / 1000));
+  }
+  return null;
+}
+
+export function notifyRateLimited(retryAfterSec: number | null, message?: string): void {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(
+    new CustomEvent('p2p:rate-limited', {
+      detail: { retryAfterSec, message },
+    })
+  );
 }
 
 export async function apiRequest<T>(
@@ -45,12 +71,20 @@ export async function apiRequest<T>(
   });
 
   if (!res.ok) {
-    let errMsg = `Request failed (${res.status})`;
+    const retryAfterSec =
+      res.status === 429 ? parseRetryAfterHeader(res.headers.get('Retry-After')) : null;
+    let errMsg =
+      res.status === 429
+        ? 'Too many requests. Please wait a moment and try again.'
+        : `Request failed (${res.status})`;
     try {
       const json = (await res.json()) as { error?: string };
       if (json.error) errMsg = json.error;
     } catch {
       // Ignore parse failure
+    }
+    if (res.status === 429) {
+      notifyRateLimited(retryAfterSec, errMsg);
     }
     if (
       res.status === 401 &&
@@ -60,7 +94,7 @@ export async function apiRequest<T>(
     ) {
       window.dispatchEvent(new CustomEvent('p2p:unauthorized', { detail: { path } }));
     }
-    throw new ApiError(errMsg, res.status);
+    throw new ApiError(errMsg, res.status, retryAfterSec);
   }
 
   return (await res.json()) as T;
@@ -86,14 +120,22 @@ export async function adminApiRequest<T>(
   });
 
   if (!res.ok) {
-    let errMsg = `Admin request failed (${res.status})`;
+    const retryAfterSec =
+      res.status === 429 ? parseRetryAfterHeader(res.headers.get('Retry-After')) : null;
+    let errMsg =
+      res.status === 429
+        ? 'Too many requests. Please wait a moment and try again.'
+        : `Admin request failed (${res.status})`;
     try {
       const json = (await res.json()) as { error?: string };
       if (json.error) errMsg = json.error;
     } catch {
       // Ignore parse failure
     }
-    throw new ApiError(errMsg, res.status);
+    if (res.status === 429) {
+      notifyRateLimited(retryAfterSec, errMsg);
+    }
+    throw new ApiError(errMsg, res.status, retryAfterSec);
   }
 
   return (await res.json()) as T;
@@ -116,14 +158,22 @@ export async function apiDownloadBufferWithProgress(
   }
   const res = await fetch(`/api${path}`, { headers, credentials: 'include' });
   if (!res.ok) {
-    let errMsg = `Failed to download encrypted attachment (${res.status}).`;
+    const retryAfterSec =
+      res.status === 429 ? parseRetryAfterHeader(res.headers.get('Retry-After')) : null;
+    let errMsg =
+      res.status === 429
+        ? 'Too many requests. Please wait a moment and try again.'
+        : `Failed to download encrypted attachment (${res.status}).`;
     try {
       const parsed = (await res.json()) as { error?: string };
       if (parsed.error) errMsg = parsed.error;
     } catch {
       // Ignore non-JSON error body
     }
-    throw new ApiError(errMsg, res.status);
+    if (res.status === 429) {
+      notifyRateLimited(retryAfterSec, errMsg);
+    }
+    throw new ApiError(errMsg, res.status, retryAfterSec);
   }
 
   const contentLenHeader = res.headers.get('Content-Length') || res.headers.get('X-File-Size');
@@ -194,14 +244,24 @@ export function apiUploadWithProgress<T>(
           reject(new ApiError('Invalid server response.', xhr.status));
         }
       } else {
-        let errMsg = `Upload failed (${xhr.status})`;
+        const retryAfterSec =
+          xhr.status === 429
+            ? parseRetryAfterHeader(xhr.getResponseHeader('Retry-After'))
+            : null;
+        let errMsg =
+          xhr.status === 429
+            ? 'Too many requests. Please wait a moment and try again.'
+            : `Upload failed (${xhr.status})`;
         try {
           const parsed = JSON.parse(xhr.responseText) as { error?: string };
           if (parsed.error) errMsg = parsed.error;
         } catch {
           // Ignore
         }
-        reject(new ApiError(errMsg, xhr.status));
+        if (xhr.status === 429) {
+          notifyRateLimited(retryAfterSec, errMsg);
+        }
+        reject(new ApiError(errMsg, xhr.status, retryAfterSec));
       }
     };
 

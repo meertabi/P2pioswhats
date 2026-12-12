@@ -6,6 +6,7 @@ import {
   scrubSecretsFromString,
   recordCustomEngineUsage,
   updateCustomEngineKey,
+  clearCustomEngineKeyCooldowns,
   getCustomEngine,
 } from './customEngines.ts';
 
@@ -34,6 +35,18 @@ const activeEngineRequests = new Map<string, number>();
 // Engine-level RPM rate limiting
 // Key: engineId -> timestamp[]
 const rpmTimestamps = new Map<string, number[]>();
+
+export function clearEngineTransientCaches(engineId: string): void {
+  const prefix = `${engineId}:`;
+  for (const k of Array.from(blockedModelsCache.keys())) {
+    if (k.startsWith(prefix)) blockedModelsCache.delete(k);
+  }
+  for (const k of Array.from(unsupportedParamsCache.keys())) {
+    if (k.startsWith(prefix)) unsupportedParamsCache.delete(k);
+  }
+  adaptiveConcurrencyCache.delete(engineId);
+  rpmTimestamps.delete(engineId);
+}
 
 function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -232,6 +245,9 @@ export async function callCustomEngineOnce(params: {
           });
 
           const latencyMs = Date.now() - startTime;
+          if (!params.keyOverride && activeKeyId !== 'direct') {
+            clearCustomEngineKeyCooldowns(engine.id, activeKeyId);
+          }
           recordCustomEngineUsage(engine.id, {
             success: true,
             latencyMs,
@@ -253,7 +269,7 @@ export async function callCustomEngineOnce(params: {
           const scrubbed = scrubSecretsFromString(msg, [plainKey]);
 
           // 1. Auth errors
-          if (status === 401 || status === 403 && /unauthorized|invalid.?key|api_key|auth|forbidden/i.test(msg)) {
+          if (status === 401 || (status === 403 && /unauthorized|invalid.?key|api_key|auth|forbidden/i.test(msg))) {
             if (!params.keyOverride) {
               handleAuthFailure(engine.id, activeKeyId, scrubbed);
             }
@@ -368,7 +384,17 @@ async function callOpenAiCompatible(params: {
 }): Promise<{ content: string; usage?: { prompt_tokens: number; completion_tokens: number } }> {
   const { engine, model, systemPrompt, userPrompt, apiKey } = params;
 
-  const url = engine.baseUrl;
+  let url = engine.baseUrl.trim();
+  try {
+    const parsedUrl = new URL(url);
+    const cleanPath = parsedUrl.pathname.replace(/\/+$/, '');
+    if (!cleanPath.endsWith('/chat/completions') && !cleanPath.endsWith('/completions')) {
+      parsedUrl.pathname = cleanPath === '' ? '/v1/chat/completions' : `${cleanPath}/chat/completions`;
+      url = parsedUrl.toString();
+    }
+  } catch {
+    // keep url as-is; fetch will surface validation error
+  }
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     'User-Agent': 'aistudio-build',

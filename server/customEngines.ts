@@ -86,6 +86,13 @@ export interface EnginePreset {
 
 export const ENGINE_PRESETS: EnginePreset[] = [
   {
+    id: 'nova_subq',
+    name: 'SubQ AI (Nova)',
+    provider: 'openai_compatible',
+    baseUrl: 'https://api.subq.ai/v1',
+    suggestedModel: 'subq-savant-1.4',
+  },
+  {
     id: 'kira_ai',
     name: 'Kira AI',
     provider: 'openai_compatible',
@@ -313,10 +320,11 @@ export async function validateAndNormalizeEngineUrl(
   let cleanPath = parsed.pathname.replace(/\/+$/, '');
   if (provider === 'openai_compatible') {
     if (cleanPath.endsWith('/chat/completions') || cleanPath.endsWith('/completions')) {
+      parsed.pathname = cleanPath;
       return parsed.toString();
     }
-    if (cleanPath.endsWith('/v1')) {
-      parsed.pathname = `${cleanPath}/chat/completions`;
+    if (cleanPath === '') {
+      parsed.pathname = '/v1/chat/completions';
       return parsed.toString();
     }
     parsed.pathname = `${cleanPath}/chat/completions`;
@@ -325,6 +333,143 @@ export async function validateAndNormalizeEngineUrl(
 
   parsed.pathname = cleanPath;
   return parsed.toString();
+}
+
+export function deriveModelsEndpointUrl(normalizedOrRawUrl: string, provider: CustomProviderType): string {
+  const parsed = new URL(normalizedOrRawUrl.trim());
+  const cleanPath = parsed.pathname.replace(/\/+$/, '');
+
+  if (provider === 'openai_compatible') {
+    if (cleanPath.endsWith('/chat/completions')) {
+      parsed.pathname = `${cleanPath.slice(0, -'/chat/completions'.length)}/models`;
+    } else if (cleanPath.endsWith('/completions')) {
+      parsed.pathname = `${cleanPath.slice(0, -'/completions'.length)}/models`;
+    } else if (cleanPath.endsWith('/models')) {
+      parsed.pathname = cleanPath;
+    } else if (cleanPath === '') {
+      parsed.pathname = '/v1/models';
+    } else {
+      parsed.pathname = `${cleanPath}/models`;
+    }
+    parsed.search = '';
+    return parsed.toString();
+  }
+
+  if (provider === 'anthropic') {
+    if (cleanPath.endsWith('/v1/messages')) {
+      parsed.pathname = `${cleanPath.slice(0, -'/messages'.length)}/models`;
+    } else if (cleanPath.endsWith('/v1')) {
+      parsed.pathname = `${cleanPath}/models`;
+    } else if (cleanPath.endsWith('/models')) {
+      parsed.pathname = cleanPath;
+    } else {
+      parsed.pathname = `${cleanPath}/v1/models`;
+    }
+    parsed.search = '';
+    return parsed.toString();
+  }
+
+  // Gemini
+  let gemBase = cleanPath;
+  if (!gemBase || gemBase.includes('chat/completions')) {
+    return 'https://generativelanguage.googleapis.com/v1beta/models';
+  }
+  if (gemBase.endsWith('/models')) {
+    parsed.pathname = gemBase;
+  } else {
+    parsed.pathname = `${gemBase}/models`;
+  }
+  parsed.search = '';
+  return parsed.toString();
+}
+
+export async function discoverModelsForProvider(params: {
+  provider: CustomProviderType;
+  baseUrl: string;
+  apiKey: string;
+  extraHeaders?: Record<string, string>;
+}): Promise<string[]> {
+  const { provider, apiKey } = params;
+  const trimmedKey = (apiKey || '').trim();
+  if (!trimmedKey) {
+    throw new Error('API key is required to load models.');
+  }
+
+  // Validates HTTPS & blocks private/metadata IPs
+  const normalizedUrl = await validateAndNormalizeEngineUrl(params.baseUrl, provider);
+  const modelsUrl = deriveModelsEndpointUrl(normalizedUrl, provider);
+
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    'User-Agent': 'aistudio-build',
+    ...(params.extraHeaders || {}),
+  };
+
+  if (provider === 'openai_compatible') {
+    headers.Authorization = `Bearer ${trimmedKey}`;
+  } else if (provider === 'anthropic') {
+    headers['x-api-key'] = trimmedKey;
+    headers['anthropic-version'] = '2023-06-01';
+  } else if (provider === 'gemini') {
+    headers['x-goog-api-key'] = trimmedKey;
+  }
+
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), 15_000);
+  let resp: Response;
+  try {
+    resp = await fetch(modelsUrl, {
+      method: 'GET',
+      headers,
+      signal: abort.signal,
+    });
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    throw new Error(`Unable to connect to ${modelsUrl}: ${scrubSecretsFromString(rawMsg, [trimmedKey])}`);
+  } finally {
+    clearTimeout(timer);
+  }
+
+  if (!resp.ok) {
+    const errText = await resp.text().catch(() => '');
+    const scrubbed = scrubSecretsFromString(errText.slice(0, 260), [trimmedKey]);
+    throw new Error(`Provider returned HTTP ${resp.status}${scrubbed ? `: ${scrubbed}` : ''}`);
+  }
+
+  const raw = (await resp.json()) as
+    | { data?: Array<{ id?: unknown; name?: unknown } | string>; models?: Array<{ id?: unknown; name?: unknown } | string> }
+    | Array<{ id?: unknown; name?: unknown } | string>;
+
+  const listRaw = Array.isArray(raw)
+    ? raw
+    : Array.isArray(raw?.data)
+      ? raw.data
+      : Array.isArray(raw?.models)
+        ? raw.models
+        : [];
+
+  const models = Array.from(
+    new Set(
+      listRaw
+        .map((m) => {
+          let id = '';
+          if (typeof m === 'string') {
+            id = m.trim();
+          } else if (m && typeof m === 'object') {
+            const obj = m as { id?: unknown; name?: unknown };
+            if (typeof obj.id === 'string') id = obj.id.trim();
+            else if (typeof obj.name === 'string') id = obj.name.trim();
+          }
+          if (provider === 'gemini' && id.startsWith('models/')) {
+            id = id.slice('models/'.length);
+          }
+          return id;
+        })
+        .filter((id) => Boolean(id) && !/(?:whisper|tts|stt|embedding|embed|dall-e|imagen)/i.test(id))
+    )
+  );
+
+  return models;
 }
 
 // --------------------------------------------------------------------------
@@ -524,8 +669,7 @@ export async function createCustomEngine(
   }
 
   const model = (input.model || '').trim();
-  if (!model) throw new Error('Model name is required.');
-  if (model.length > 120 || !MODEL_NAME_RE.test(model)) {
+  if (model.length > 120 || (model && !MODEL_NAME_RE.test(model))) {
     throw new Error('Model name is invalid.');
   }
 
@@ -633,7 +777,7 @@ export async function updateCustomEngine(
 
   if (partial.model !== undefined) {
     const m = partial.model.trim();
-    if (!m || m.length > 120 || !MODEL_NAME_RE.test(m)) {
+    if (m.length > 120 || (m && !MODEL_NAME_RE.test(m))) {
       throw new Error('Model name is invalid.');
     }
     updated.model = m;
@@ -775,6 +919,27 @@ export function updateCustomEngineKey(
   return engine;
 }
 
+export function clearCustomEngineKeyCooldowns(
+  engineId: string,
+  onlyKeyId?: string
+): void {
+  const engine = getCustomEngine(engineId);
+  if (!engine) return;
+  let changed = false;
+  for (const key of engine.keys) {
+    if (onlyKeyId && key.id !== onlyKeyId) continue;
+    if (key.disabledUntil !== null || key.lastError !== null) {
+      key.disabledUntil = null;
+      key.lastError = null;
+      changed = true;
+    }
+  }
+  if (changed) {
+    engine.updatedAt = new Date().toISOString();
+    persistCustomEngine(engine);
+  }
+}
+
 export function deleteCustomEngineKey(
   engineId: string,
   keyId: string,
@@ -807,6 +972,9 @@ export function setCustomEngineStatus(
   if (!engine) throw new Error('Custom translation engine not found.');
 
   if (status === 'live') {
+    if (!engine.model || !engine.model.trim() || engine.model.trim() === 'default-model') {
+      throw new Error('A Model ID must be selected before publishing live.');
+    }
     const hasEnabledKey = engine.keys.some((k) => k.enabled);
     if (!hasEnabledKey) {
       throw new Error('At least one enabled API key is required before publishing live.');

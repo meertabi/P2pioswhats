@@ -1,13 +1,46 @@
-import type { Server as HttpServer } from 'node:http';
+import type { IncomingMessage, Server as HttpServer } from 'node:http';
 import { WebSocketServer, WebSocket } from 'ws';
 import { db } from './db.ts';
 import { getPlatformConfig } from './config.ts';
-import { isBlockedBetween, verifySessionToken } from './auth.ts';
+import { isBlockedBetween, verifySessionToken, type SessionPayload } from './auth.ts';
 import { persistCallLogToCloud, persistMessageToCloud } from './cloudSync.ts';
+import {
+  MAX_OPEN_WS_CONNECTIONS,
+  decrementOpenWsCount,
+  extractWsClientIp,
+  getOpenWsCount,
+  hasRecentStrikes,
+  incrementOpenWsCount,
+  isBanned,
+  isUnderAttack,
+  recordSecurityBlock,
+  strike,
+  wsUpgradeLimiter,
+} from './security.ts';
 
 interface AuthedSocket extends WebSocket {
   userId?: string;
   isAlive?: boolean;
+}
+
+const VALID_CLIENT_WS_EVENTS = new Set(['typing:start', 'typing:stop', 'call:signal']);
+const preVerifiedUpgradeMeta = new WeakMap<IncomingMessage, { payload: SessionPayload; ip: string }>();
+
+function rejectWsUpgrade(
+  socket: import('node:stream').Duplex,
+  statusLine: string,
+  extraHeaders = ''
+): void {
+  try {
+    socket.write(`HTTP/1.1 ${statusLine}\r\n${extraHeaders}Connection: close\r\n\r\n`);
+  } catch {
+    // ignore broken pipe
+  }
+  try {
+    socket.destroy();
+  } catch {
+    // ignore
+  }
 }
 
 const userSockets = new Map<string, Set<AuthedSocket>>();
@@ -64,12 +97,66 @@ function broadcastPresence(userId: string, isOnline: boolean): void {
 }
 
 export function attachWebSocketServer(server: HttpServer): void {
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({
+    noServer: true,
+    maxPayload: 512 * 1024,
+    perMessageDeflate: false,
+  });
 
   server.on('upgrade', (req, socket, head) => {
     try {
-      const pathname = new URL(req.url || '/', 'http://localhost').pathname;
-      if (pathname !== '/ws') return;
+      const rawUrl = req.url || '/';
+      const ip = extractWsClientIp(req);
+      const url = new URL(rawUrl, 'http://localhost');
+      if (url.pathname !== '/ws') return;
+
+      if (rawUrl.length > 4096) {
+        strike(ip, 2);
+        recordSecurityBlock('malformed', ip);
+        rejectWsUpgrade(socket, '400 Bad Request');
+        return;
+      }
+
+      const bannedSec = isBanned(ip);
+      if (bannedSec > 0) {
+        rejectWsUpgrade(socket, '429 Too Many Requests', `Retry-After: ${bannedSec}\r\n`);
+        return;
+      }
+
+      if (isUnderAttack() && hasRecentStrikes(ip)) {
+        recordSecurityBlock('wsRejected', ip);
+        rejectWsUpgrade(socket, '429 Too Many Requests', 'Retry-After: 60\r\n');
+        return;
+      }
+
+      const upgradeHit = wsUpgradeLimiter.take(`ip:${ip}`, isUnderAttack() ? 2 : 1);
+      if (!upgradeHit.ok) {
+        strike(ip, 1);
+        recordSecurityBlock('wsRejected', ip);
+        rejectWsUpgrade(
+          socket,
+          '429 Too Many Requests',
+          `Retry-After: ${upgradeHit.retryAfterSec}\r\n`
+        );
+        return;
+      }
+
+      const token = url.searchParams.get('token');
+      const payload = token ? verifySessionToken(token) : null;
+      if (!token || !payload) {
+        strike(ip, 2);
+        recordSecurityBlock('wsRejected', ip);
+        rejectWsUpgrade(socket, '401 Unauthorized');
+        return;
+      }
+
+      if (getOpenWsCount() >= MAX_OPEN_WS_CONNECTIONS) {
+        recordSecurityBlock('wsRejected', ip);
+        rejectWsUpgrade(socket, '503 Service Unavailable', 'Retry-After: 15\r\n');
+        return;
+      }
+
+      preVerifiedUpgradeMeta.set(req, { payload, ip });
       wss.handleUpgrade(req, socket, head, (ws) => {
         wss.emit('connection', ws, req);
       });
@@ -93,17 +180,38 @@ export function attachWebSocketServer(server: HttpServer): void {
   wss.on('close', () => clearInterval(heartbeat));
 
   wss.on('connection', (ws: AuthedSocket, req) => {
-    const url = new URL(req.url || '/ws', 'http://localhost');
-    const token = url.searchParams.get('token');
-    if (!token) {
-      ws.close(4001, 'Authentication required');
-      return;
-    }
+    incrementOpenWsCount();
+    let countReleased = false;
+    const releaseOpenCount = () => {
+      if (!countReleased) {
+        countReleased = true;
+        decrementOpenWsCount();
+      }
+    };
+    ws.once('close', releaseOpenCount);
+    ws.on('error', () => {
+      try {
+        ws.close();
+      } catch {
+        // ignore
+      }
+    });
 
-    const payload = verifySessionToken(token);
+    const meta = preVerifiedUpgradeMeta.get(req);
+    const clientIp = meta?.ip || extractWsClientIp(req);
+    let payload = meta?.payload || null;
     if (!payload) {
-      ws.close(4001, 'Invalid session token');
-      return;
+      const url = new URL(req.url || '/ws', 'http://localhost');
+      const token = url.searchParams.get('token');
+      if (!token) {
+        ws.close(4001, 'Authentication required');
+        return;
+      }
+      payload = verifySessionToken(token);
+      if (!payload) {
+        ws.close(4001, 'Invalid session token');
+        return;
+      }
     }
 
     const device = db
@@ -127,6 +235,20 @@ export function attachWebSocketServer(server: HttpServer): void {
     if (!set) {
       set = new Set<AuthedSocket>();
       userSockets.set(userId, set);
+    }
+    while (set.size >= 8) {
+      const oldest = set.values().next().value as AuthedSocket | undefined;
+      if (!oldest) break;
+      set.delete(oldest);
+      try {
+        oldest.close(4008, 'Too many connections');
+      } catch {
+        try {
+          oldest.terminate();
+        } catch {
+          // ignore
+        }
+      }
     }
     set.add(ws);
     onlineUserIds.add(userId);
@@ -164,13 +286,64 @@ export function attachWebSocketServer(server: HttpServer): void {
       ws.isAlive = true;
     });
 
+    // Per-socket message token bucket (capacity 120, refill 30/s) + invalid payload tracker
+    let msgTokens = 120;
+    let msgLastTs = Date.now();
+    let exceedWindowStart = 0;
+    let exceedCount = 0;
+    let invalidCount = 0;
+
     ws.on('message', (raw) => {
+      const nowTs = Date.now();
+      const elapsedSec = Math.max(0, (nowTs - msgLastTs) / 1000);
+      msgTokens = Math.min(120, msgTokens + elapsedSec * 30);
+      msgLastTs = nowTs;
+
+      if (msgTokens < 1) {
+        if (nowTs - exceedWindowStart > 10_000) {
+          exceedWindowStart = nowTs;
+          exceedCount = 1;
+        } else {
+          exceedCount += 1;
+        }
+        if (exceedCount > 5) {
+          strike(clientIp, 2);
+          recordSecurityBlock('wsRejected', clientIp);
+          try {
+            ws.close(1008, 'Rate limit');
+          } catch {
+            // ignore
+          }
+        }
+        return;
+      }
+      msgTokens -= 1;
+
       try {
         const msg = JSON.parse(raw.toString()) as {
-          event?: string;
+          event?: unknown;
           data?: Record<string, unknown>;
         };
-        if (!msg.event || !msg.data) return;
+        if (
+          !msg ||
+          typeof msg !== 'object' ||
+          typeof msg.event !== 'string' ||
+          !VALID_CLIENT_WS_EVENTS.has(msg.event) ||
+          !msg.data ||
+          typeof msg.data !== 'object'
+        ) {
+          invalidCount += 1;
+          if (invalidCount >= 20) {
+            strike(clientIp, 2);
+            recordSecurityBlock('wsRejected', clientIp);
+            try {
+              ws.close(1008, 'Invalid message');
+            } catch {
+              // ignore
+            }
+          }
+          return;
+        }
 
         if (msg.event === 'typing:start' || msg.event === 'typing:stop') {
           const cfg = getPlatformConfig();
@@ -318,7 +491,16 @@ export function attachWebSocketServer(server: HttpServer): void {
           });
         }
       } catch {
-        // Ignore malformed WS payloads
+        invalidCount += 1;
+        if (invalidCount >= 20) {
+          strike(clientIp, 2);
+          recordSecurityBlock('wsRejected', clientIp);
+          try {
+            ws.close(1008, 'Invalid message');
+          } catch {
+            // ignore
+          }
+        }
       }
     });
 

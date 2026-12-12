@@ -55,6 +55,7 @@ interface AuthContextValue {
     password: string;
     confirmPassword: string;
     contactEmail?: string;
+    turnstileToken?: string;
   }) => Promise<void>;
   loginAccount: (payload: { username: string; password: string }) => Promise<void>;
   logoutAccount: () => Promise<void>;
@@ -174,8 +175,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
+  const wsStabilityTimerRef = useRef<number | null>(null);
   const reconnectAttemptRef = useRef<number>(0);
   const intentionalCloseRef = useRef<boolean>(false);
+  const wsDisplacedRef = useRef<boolean>(false);
+  const rateLimitedUntilRef = useRef<number>(0);
   const listenersRef = useRef<Set<WsEventHandler>>(new Set());
 
   const meteredClientRef = useRef<MeteredRealtimeClient | null>(null);
@@ -471,9 +475,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const disconnectWs = useCallback(() => {
     intentionalCloseRef.current = true;
+    wsDisplacedRef.current = false;
     if (reconnectTimerRef.current) {
       window.clearTimeout(reconnectTimerRef.current);
       reconnectTimerRef.current = null;
+    }
+    if (wsStabilityTimerRef.current) {
+      window.clearTimeout(wsStabilityTimerRef.current);
+      wsStabilityTimerRef.current = null;
     }
     if (wsRef.current) {
       wsRef.current.close();
@@ -576,15 +585,33 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       ) {
         return;
       }
+      if (reconnectTimerRef.current) {
+        window.clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+      if (wsStabilityTimerRef.current) {
+        window.clearTimeout(wsStabilityTimerRef.current);
+        wsStabilityTimerRef.current = null;
+      }
       intentionalCloseRef.current = false;
+      wsDisplacedRef.current = false;
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const wsUrl = `${protocol}//${window.location.host}/ws?token=${encodeURIComponent(token)}`;
       const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
+      let opened = false;
 
       ws.onopen = () => {
-        reconnectAttemptRef.current = 0;
+        opened = true;
         setWsConnected(true);
+        if (wsStabilityTimerRef.current) {
+          window.clearTimeout(wsStabilityTimerRef.current);
+        }
+        wsStabilityTimerRef.current = window.setTimeout(() => {
+          if (wsRef.current === ws && ws.readyState === WebSocket.OPEN) {
+            reconnectAttemptRef.current = 0;
+          }
+        }, 30_000);
       };
 
       ws.onmessage = (evt) => {
@@ -618,46 +645,69 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       ws.onclose = (closeEvt) => {
         setWsConnected(false);
-        wsRef.current = null;
-        if (!intentionalCloseRef.current) {
-          const attempt = reconnectAttemptRef.current;
-          reconnectAttemptRef.current = Math.min(attempt + 1, 5);
-          const delayMs = Math.min(1000 * Math.pow(2, attempt), 10000);
+        if (wsRef.current === ws) {
+          wsRef.current = null;
+        }
+        if (wsStabilityTimerRef.current) {
+          window.clearTimeout(wsStabilityTimerRef.current);
+          wsStabilityTimerRef.current = null;
+        }
+        if (intentionalCloseRef.current) {
+          return;
+        }
 
-          if (closeEvt.code === 4001) {
-            reconnectTimerRef.current = window.setTimeout(async () => {
-              try {
-                const restored = await apiRequest<{ authenticated: boolean; token: string | null }>(
-                  '/auth/session'
-                );
-                if (restored.authenticated && restored.token) {
-                  setAuthToken(restored.token);
-                  connectWs(restored.token);
-                } else {
-                  clearShellCache();
-                  clearCryptoSessionCaches();
-                  cachedUserIdRef.current = null;
-                  setLoggedInHint(false);
-                  setAuthToken(null);
-                  setUser(null);
-                  setSettings(null);
-                  setIdentityKeys(null);
-                  setKeyHistory([]);
-                  disconnectMeteredRealtime(null);
-                }
-              } catch {
-                // Retry on next network wake
+        // Replaced by a newer tab/connection — never auto-reconnect this displaced tab
+        if (closeEvt.code === 4008) {
+          wsDisplacedRef.current = true;
+          return;
+        }
+
+        const attempt = reconnectAttemptRef.current;
+        reconnectAttemptRef.current = Math.min(attempt + 1, 6);
+        const expDelayMs = Math.min(1000 * Math.pow(2, attempt), 30_000);
+        const jitterMs = Math.floor(Math.random() * 1000);
+
+        if (closeEvt.code === 4001) {
+          reconnectTimerRef.current = window.setTimeout(async () => {
+            try {
+              const restored = await apiRequest<{ authenticated: boolean; token: string | null }>(
+                '/auth/session'
+              );
+              if (restored.authenticated && restored.token) {
+                setAuthToken(restored.token);
+                connectWs(restored.token);
+              } else {
+                clearShellCache();
+                clearCryptoSessionCaches();
+                cachedUserIdRef.current = null;
+                setLoggedInHint(false);
+                setAuthToken(null);
+                setUser(null);
+                setSettings(null);
+                setIdentityKeys(null);
+                setKeyHistory([]);
+                disconnectMeteredRealtime(null);
               }
-            }, 600);
-            return;
-          }
+            } catch {
+              // Retry on next network wake
+            }
+          }, 600 + jitterMs);
+          return;
+        }
 
-          if (getAuthToken()) {
-            reconnectTimerRef.current = window.setTimeout(() => {
-              const current = getAuthToken();
-              if (current) connectWs(current);
-            }, delayMs);
-          }
+        if (getAuthToken()) {
+          const now = Date.now();
+          const rateLimitRemainingMs = Math.max(0, rateLimitedUntilRef.current - now);
+          // When upgrade failed before opening (e.g. 429 / 503), wait at least 15s
+          const minUpgradeRejectWaitMs = !opened || rateLimitRemainingMs > 0 ? 15_000 : 0;
+          const delayMs =
+            Math.max(expDelayMs, minUpgradeRejectWaitMs, rateLimitRemainingMs) + jitterMs;
+
+          reconnectTimerRef.current = window.setTimeout(() => {
+            if (wsDisplacedRef.current) return;
+            const current = getAuthToken();
+            if (current) connectWs(current);
+          }, delayMs);
         }
       };
     },
@@ -691,6 +741,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       } catch {
         // Ignore
       }
+      wsDisplacedRef.current = false;
       connectWs(restored.token);
       void reconcileUserKeys(restored.user.id).catch(() => {});
       return true;
@@ -751,6 +802,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       void refreshPlatformStatus();
       const current = getAuthToken();
       if (current) {
+        if (wsDisplacedRef.current) return;
+        if (Date.now() < rateLimitedUntilRef.current) return;
         if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
           reconnectAttemptRef.current = 0;
           connectWsRef.current(current);
@@ -766,6 +819,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (!initializingRef.current && !explicitLogout) {
         void restoreSessionRef.current().catch(() => {});
       }
+    };
+
+    const handleRateLimited = (evt: Event) => {
+      const detail = (evt as CustomEvent<{ retryAfterSec?: number | null }>).detail;
+      const waitSec = Math.max(15, Number(detail?.retryAfterSec || 15));
+      rateLimitedUntilRef.current = Math.max(
+        rateLimitedUntilRef.current,
+        Date.now() + waitSec * 1000
+      );
     };
 
     const handleUnauthorized = (evt: Event) => {
@@ -794,11 +856,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     window.addEventListener('online', handleResume);
     window.addEventListener('pageshow', handleResume);
     window.addEventListener('p2p:unauthorized', handleUnauthorized);
+    window.addEventListener('p2p:rate-limited', handleRateLimited);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
       window.removeEventListener('online', handleResume);
       window.removeEventListener('pageshow', handleResume);
       window.removeEventListener('p2p:unauthorized', handleUnauthorized);
+      window.removeEventListener('p2p:rate-limited', handleRateLimited);
       document.removeEventListener('visibilitychange', onVisibility);
       disconnectMeteredRealtime(null);
       disconnectWs();
@@ -833,6 +897,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       password: string;
       confirmPassword: string;
       contactEmail?: string;
+      turnstileToken?: string;
     }) => {
       setLoading(true);
       try {

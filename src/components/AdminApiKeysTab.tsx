@@ -17,7 +17,7 @@ import { useToast } from '../context/ToastContext.tsx';
 import { AdminPoopKeyPoolPanel } from './AdminPoopKeyPoolPanel.tsx';
 
 interface LinkedEngineInfo {
-  tier: 'pro' | 'lite_pro' | 'spitze' | 'bunny' | 'poop';
+  tier: 'pro' | 'lite_pro' | 'spitze' | 'bunny' | 'poop' | 'nova';
   label: string;
   overrideModel: string;
   effectiveModel: string;
@@ -212,7 +212,7 @@ export function AdminApiKeysTab() {
       id: 'translations',
       label: 'AI Translation Engines',
       icon: Globe,
-      hint: 'API keys & active models for Gemini (Pro / Lite Pro), DeepL, Groq (Spitze), A2Agent (Bunny), and Kira (Poop)',
+      hint: 'API keys & active models for Gemini (Pro / Lite Pro), DeepL, Groq (Spitze), A2Agent (Bunny), Kira (Poop · Free OFF), and SubQ AI (Nova · Free Daily)',
     },
     { id: 'calling', label: 'Voice Calling & TURN Relay', icon: Globe, hint: 'Metered TURN credentials and usage monitoring keys' },
     { id: 'realtime', label: 'Real-time Messaging', icon: Globe, hint: 'Metered Realtime secret keys and channel IDs' },

@@ -70,7 +70,7 @@ export interface BuiltInEngineConfig {
 }
 
 export interface BuiltInEngineView {
-  tier: 'pro' | 'lite_pro' | 'spitze' | 'bunny' | 'poop' | 'lite_max';
+  tier: 'pro' | 'lite_pro' | 'spitze' | 'bunny' | 'poop' | 'nova' | 'lite_max';
   publicName: string;
   adminLabel: string;
   configurable: boolean;
@@ -178,6 +178,7 @@ interface TestResult {
 interface ConnectionTestResult {
   keys: Array<{ id: string; label: string; ok: boolean; error?: string; latencyMs: number }>;
   models: string[];
+  suggestedModel?: string;
 }
 
 interface AdminTranslationEnginesTabProps {
@@ -315,6 +316,7 @@ function BuiltInEngineCard({ engine, onUpdated, onSwitchToApiKeys }: BuiltInCard
     if (engine.tier === 'spitze') return 'Default: llama-3.3-70b-versatile';
     if (engine.tier === 'bunny') return 'Default: deepseek-chat';
     if (engine.tier === 'poop') return 'Default: subq-savant-1.4';
+    if (engine.tier === 'nova') return 'Default: subq-savant-1.4';
     return '';
   }, [engine.tier]);
 
@@ -347,7 +349,7 @@ function BuiltInEngineCard({ engine, onUpdated, onSwitchToApiKeys }: BuiltInCard
     if (engine.tier !== 'pro' && engine.tier !== 'lite_pro') {
       payload.temperature = Number.isFinite(parsedTemp) ? parsedTemp : null;
     }
-    if (engine.tier === 'poop') {
+    if (engine.tier === 'poop' || engine.tier === 'nova') {
       payload.reasoningEffort = reasoningEffort;
       payload.concurrency = Number.isFinite(parsedConc) ? parsedConc : null;
     }
@@ -524,6 +526,16 @@ function BuiltInEngineCard({ engine, onUpdated, onSwitchToApiKeys }: BuiltInCard
               <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-[#202C33] text-[11px] font-mono text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
                 {engine.effective.model}
               </span>
+              {engine.tier === 'nova' && (
+                <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border border-cyan-500/30">
+                  Free Daily: ON
+                </span>
+              )}
+              {engine.tier === 'poop' && (
+                <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border border-slate-300 dark:border-slate-700">
+                  Free Daily: OFF
+                </span>
+              )}
             </div>
           </div>
         </div>
@@ -678,14 +690,14 @@ function BuiltInEngineCard({ engine, onUpdated, onSwitchToApiKeys }: BuiltInCard
                         max={1.5}
                         value={temperature}
                         onChange={(e) => setTemperature(e.target.value)}
-                        placeholder={engine.tier === 'poop' ? 'Default: 0.3' : 'Default: 0.35'}
+                        placeholder={engine.tier === 'poop' || engine.tier === 'nova' ? 'Default: 0.3' : 'Default: 0.35'}
                         className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#202C33] border border-slate-200 dark:border-slate-700 text-xs font-mono text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#00A884]"
                       />
                     </div>
                   )}
 
-                  {/* Poop only fields */}
-                  {engine.tier === 'poop' && (
+                  {/* Poop & Nova fields */}
+                  {(engine.tier === 'poop' || engine.tier === 'nova') && (
                     <>
                       <div className="space-y-1.5">
                         <label className="block text-xs font-semibold text-slate-700 dark:text-slate-200">
@@ -1252,6 +1264,8 @@ function CustomEngineWizardModal({
     initialEngine?.reasoningEffort || ''
   );
   const [discoveredModels, setDiscoveredModels] = useState<string[]>([]);
+  const [loadingModels, setLoadingModels] = useState(false);
+  const [modelsError, setModelsError] = useState<string | null>(null);
 
   // Step 4: Prompts
   const [translationPrompt, setTranslationPrompt] = useState(initialEngine?.translationPrompt || '');
@@ -1353,6 +1367,9 @@ function CustomEngineWizardModal({
     setTestPassedOnce(Boolean(initialEngine?.lastTestOk));
     setSampleResult(null);
     setConnResult(null);
+    setDiscoveredModels([]);
+    setModelsError(null);
+    setLoadingModels(false);
   }, [open, initialEngine, initialStep]);
 
   if (!open) return null;
@@ -1428,7 +1445,7 @@ function CustomEngineWizardModal({
       description: description.trim(),
       provider,
       baseUrl: baseUrl.trim(),
-      model: model.trim() || 'default-model',
+      model: model.trim(),
       fallbackModels,
       keyStrategy,
       stream: streaming,
@@ -1483,18 +1500,93 @@ function CustomEngineWizardModal({
     }
   };
 
+  const handleLoadCustomModels = async () => {
+    if (!baseUrl.trim()) {
+      showToast('Enter a Base URL first.', 'error');
+      return;
+    }
+    const candidateApiKey =
+      pendingKeys.find((k) => k.value.trim())?.value.trim() || newKeyValue.trim();
+    if (!candidateApiKey && !engineId) {
+      showToast('Enter an API key first to load models.', 'error');
+      return;
+    }
+
+    let extraHeaders: Record<string, string> = {};
+    try {
+      const built = buildHeadersAndBody();
+      if (built.error) {
+        showToast(built.error, 'error');
+        return;
+      }
+      extraHeaders = built.extraHeaders;
+    } catch {
+      // Ignore header parse error here
+    }
+
+    setLoadingModels(true);
+    setModelsError(null);
+    try {
+      const res = await adminApiRequest<{ models: string[] }>(
+        '/khuljasimsim/translate/custom-engines/models',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            provider,
+            baseUrl: baseUrl.trim(),
+            apiKey: candidateApiKey || undefined,
+            engineId: engineId || undefined,
+            extraHeaders,
+          }),
+        }
+      );
+      const list = Array.isArray(res.models) ? res.models : [];
+      setDiscoveredModels(list);
+      if (list.length === 0) {
+        setModelsError('Provider returned 0 models. Enter a Model ID manually below.');
+        showToast('No models returned by endpoint. Enter a Model ID manually.', 'info');
+      } else {
+        if (!model.trim() || model.trim() === 'default-model') {
+          setModel(list[0]);
+        }
+        showToast(`Loaded ${list.length} model${list.length === 1 ? '' : 's'}.`, 'success');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to load models.';
+      setModelsError(msg);
+      showToast(msg, 'error');
+    } finally {
+      setLoadingModels(false);
+    }
+  };
+
   const handleTestConnection = async () => {
+    if (!baseUrl.trim()) {
+      showToast('Enter a Base URL first.', 'error');
+      return;
+    }
     setTestingConn(true);
     setConnResult(null);
     try {
       const id = await ensureEnginePersisted(true);
       const res = await adminApiRequest<ConnectionTestResult>(
         `/khuljasimsim/translate/custom-engines/${id}/test-connection`,
-        { method: 'POST' }
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            modelOverride: model.trim(),
+            baseUrlOverride: baseUrl.trim(),
+            providerOverride: provider,
+          }),
+        }
       );
       setConnResult(res);
       if (res.models && res.models.length > 0) {
         setDiscoveredModels(res.models);
+        setModelsError(null);
+        if (!model.trim() || model.trim() === 'default-model') {
+          setModel(res.suggestedModel || res.models[0]);
+        }
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Connection test failed.', 'error');
@@ -1518,6 +1610,7 @@ function CustomEngineWizardModal({
           body: JSON.stringify({
             label: newKeyLabel.trim() || `Key ${savedKeys.length + 1}`,
             value: newKeyValue.trim(),
+            model: model.trim(),
             force,
           }),
         }
@@ -1564,6 +1657,11 @@ function CustomEngineWizardModal({
   };
 
   const handleRunSampleTest = async () => {
+    if (!model.trim()) {
+      showToast('Select or enter a Model ID first (use Load Models in Step 2 or Step 3).', 'error');
+      setStep(2);
+      return;
+    }
     setTestingSample(true);
     setSampleResult(null);
     try {
@@ -1599,6 +1697,11 @@ function CustomEngineWizardModal({
     targetStatus: 'draft' | 'live' | null,
     options?: { forceModel?: boolean; forcePublish?: boolean }
   ) => {
+    if (targetStatus === 'live' && !model.trim()) {
+      showToast('Select or enter a Model ID before publishing live.', 'error');
+      setStep(2);
+      return;
+    }
     if (targetStatus === 'live' && !testPassedOnce && !options?.forcePublish) {
       setConfirmPublishWithoutTest(true);
       return;
@@ -1961,6 +2064,67 @@ function CustomEngineWizardModal({
                 </div>
               )}
 
+              {/* Model Discovery & Selection (right after URL & Key entry) */}
+              <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-[#202C33]/70 border border-slate-200 dark:border-slate-700 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                      Model Discovery &amp; Selection *
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Load available models from your URL &amp; API key, then pick one or enter a Model ID manually.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={loadingModels || !baseUrl.trim()}
+                    onClick={() => void handleLoadCustomModels()}
+                    className="px-3 py-1.5 rounded-lg bg-[#00A884] hover:bg-[#008f70] text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+                  >
+                    {loadingModels ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="w-3.5 h-3.5" />
+                    )}
+                    {loadingModels ? 'Loading...' : 'Load models'}
+                  </button>
+                </div>
+
+                {discoveredModels.length > 0 && (
+                  <select
+                    value={discoveredModels.includes(model.trim()) ? model.trim() : '__custom__'}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (val !== '__custom__') setModel(val);
+                    }}
+                    className="w-full px-3 py-2 rounded-xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-slate-700 text-xs font-mono text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#00A884]"
+                  >
+                    {!discoveredModels.includes(model.trim()) && (
+                      <option value="__custom__">
+                        {model.trim() ? `Custom: ${model.trim()}` : `-- Select from ${discoveredModels.length} loaded models --`}
+                      </option>
+                    )}
+                    {discoveredModels.map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                  </select>
+                )}
+
+                <input
+                  type="text"
+                  list="custom-discovered-models"
+                  value={model}
+                  onChange={(e) => setModel(e.target.value)}
+                  placeholder="e.g. subq-savant-1.4 (or click Load models)"
+                  className="w-full px-3 py-2 rounded-xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-slate-700 text-xs font-mono text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#00A884]"
+                />
+                {modelsError && (
+                  <p className="text-[11px] text-amber-600 dark:text-amber-400">{modelsError}</p>
+                )}
+              </div>
+
               {/* Test connection */}
               <div className="pt-2 space-y-2.5">
                 <button
@@ -1991,7 +2155,7 @@ function CustomEngineWizardModal({
                     )}
                     {connResult.models.length > 0 && (
                       <div className="text-[11px] text-[#00A884]">
-                        Discovered {connResult.models.length} models (available in Step 3 dropdown).
+                        Discovered {connResult.models.length} models.
                       </div>
                     )}
                   </div>
@@ -2004,15 +2168,51 @@ function CustomEngineWizardModal({
             <div className="space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div className="space-y-1.5">
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-200">
-                    Model ID *
-                  </label>
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-200">
+                      Model ID *
+                    </label>
+                    <button
+                      type="button"
+                      disabled={loadingModels || !baseUrl.trim()}
+                      onClick={() => void handleLoadCustomModels()}
+                      className="text-[11px] font-semibold text-[#00A884] hover:underline inline-flex items-center gap-1 disabled:opacity-50"
+                    >
+                      {loadingModels ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <RefreshCw className="w-3 h-3" />
+                      )}
+                      Load models
+                    </button>
+                  </div>
+                  {discoveredModels.length > 0 && (
+                    <select
+                      value={discoveredModels.includes(model.trim()) ? model.trim() : '__custom__'}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        if (val !== '__custom__') setModel(val);
+                      }}
+                      className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#202C33] border border-slate-200 dark:border-slate-700 text-xs font-mono text-slate-900 dark:text-white"
+                    >
+                      {!discoveredModels.includes(model.trim()) && (
+                        <option value="__custom__">
+                          {model.trim() ? `Custom: ${model.trim()}` : `-- Select from ${discoveredModels.length} loaded models --`}
+                        </option>
+                      )}
+                      {discoveredModels.map((m) => (
+                        <option key={m} value={m}>
+                          {m}
+                        </option>
+                      ))}
+                    </select>
+                  )}
                   <input
                     type="text"
                     list="custom-discovered-models"
                     value={model}
                     onChange={(e) => setModel(e.target.value)}
-                    placeholder="e.g. deepseek-v4.1-flash-free"
+                    placeholder="e.g. subq-savant-1.4"
                     className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#202C33] border border-slate-200 dark:border-slate-700 text-xs font-mono text-slate-900 dark:text-white"
                   />
                   <datalist id="custom-discovered-models">

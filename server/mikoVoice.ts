@@ -1,11 +1,24 @@
-import type { Server as HttpServer } from 'node:http';
+import type { IncomingMessage, Server as HttpServer } from 'node:http';
 import { WebSocket, WebSocketServer, type RawData } from 'ws';
-import { verifySessionToken } from './auth.ts';
+import { verifySessionToken, type SessionPayload } from './auth.ts';
 import { persistMikoVoiceUsageToCloudBg, persistPlatformSettingKeyToCloudBg } from './cloudSync.ts';
 import { getUserTimeOfDayLabel, insertCompanionCallLogMessage } from './companion.ts';
 import { getPlatformConfig } from './config.ts';
 import { db } from './db.ts';
 import { recallUserMemory, rememberFromTurn } from './gbrain.ts';
+import {
+  MAX_OPEN_WS_CONNECTIONS,
+  decrementOpenWsCount,
+  extractWsClientIp,
+  getOpenWsCount,
+  hasRecentStrikes,
+  incrementOpenWsCount,
+  isBanned,
+  isUnderAttack,
+  recordSecurityBlock,
+  strike,
+  wsUpgradeLimiter,
+} from './security.ts';
 
 const DEEPGRAM_AGENT_URL = 'wss://agent.deepgram.com/v1/agent/converse';
 const MAX_CONCURRENT_CALLS = 40;
@@ -328,13 +341,87 @@ function rawDataToString(data: RawData): string {
   return Buffer.from(data).toString('utf8');
 }
 
+const userMikoSockets = new Map<string, Set<WebSocket>>();
+const preVerifiedMikoMeta = new WeakMap<IncomingMessage, SessionPayload>();
+
+function rejectMikoUpgrade(
+  socket: import('node:stream').Duplex,
+  statusLine: string,
+  extraHeaders = ''
+): void {
+  try {
+    socket.write(`HTTP/1.1 ${statusLine}\r\n${extraHeaders}Connection: close\r\n\r\n`);
+  } catch {
+    // ignore broken pipe
+  }
+  try {
+    socket.destroy();
+  } catch {
+    // ignore
+  }
+}
+
 export function attachMikoVoiceServer(server: HttpServer): void {
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({
+    noServer: true,
+    maxPayload: 256 * 1024,
+    perMessageDeflate: false,
+  });
 
   server.on('upgrade', (req, socket, head) => {
     try {
-      const pathname = new URL(req.url || '/', 'http://localhost').pathname;
-      if (pathname !== '/ws/miko-call') return;
+      const rawUrl = req.url || '/';
+      const ip = extractWsClientIp(req);
+      const url = new URL(rawUrl, 'http://localhost');
+      if (url.pathname !== '/ws/miko-call') return;
+
+      if (rawUrl.length > 4096) {
+        strike(ip, 2);
+        recordSecurityBlock('malformed', ip);
+        rejectMikoUpgrade(socket, '400 Bad Request');
+        return;
+      }
+
+      const bannedSec = isBanned(ip);
+      if (bannedSec > 0) {
+        rejectMikoUpgrade(socket, '429 Too Many Requests', `Retry-After: ${bannedSec}\r\n`);
+        return;
+      }
+
+      if (isUnderAttack() && hasRecentStrikes(ip)) {
+        recordSecurityBlock('wsRejected', ip);
+        rejectMikoUpgrade(socket, '429 Too Many Requests', 'Retry-After: 60\r\n');
+        return;
+      }
+
+      const upgradeHit = wsUpgradeLimiter.take(`ip:${ip}`, isUnderAttack() ? 2 : 1);
+      if (!upgradeHit.ok) {
+        strike(ip, 1);
+        recordSecurityBlock('wsRejected', ip);
+        rejectMikoUpgrade(
+          socket,
+          '429 Too Many Requests',
+          `Retry-After: ${upgradeHit.retryAfterSec}\r\n`
+        );
+        return;
+      }
+
+      const token = url.searchParams.get('token');
+      const payload = token ? verifySessionToken(token) : null;
+      if (!token || !payload) {
+        strike(ip, 2);
+        recordSecurityBlock('wsRejected', ip);
+        rejectMikoUpgrade(socket, '401 Unauthorized');
+        return;
+      }
+
+      if (getOpenWsCount() >= MAX_OPEN_WS_CONNECTIONS) {
+        recordSecurityBlock('wsRejected', ip);
+        rejectMikoUpgrade(socket, '503 Service Unavailable', 'Retry-After: 15\r\n');
+        return;
+      }
+
+      preVerifiedMikoMeta.set(req, payload);
       wss.handleUpgrade(req, socket, head, (ws) => {
         wss.emit('connection', ws, req);
       });
@@ -344,8 +431,17 @@ export function attachMikoVoiceServer(server: HttpServer): void {
   });
 
   wss.on('connection', (clientWs, req) => {
+    incrementOpenWsCount();
+    let countReleased = false;
+    const releaseOpenCount = () => {
+      if (!countReleased) {
+        countReleased = true;
+        decrementOpenWsCount();
+      }
+    };
+    clientWs.once('close', releaseOpenCount);
+
     const url = new URL(req.url || '/ws/miko-call', 'http://localhost');
-    const token = url.searchParams.get('token');
     const uiLang =
       String(url.searchParams.get('lang') || '')
         .toLowerCase()
@@ -354,15 +450,19 @@ export function attachMikoVoiceServer(server: HttpServer): void {
     // (Devanagari); everyone else gets Urdu script.
     const userTz = String(url.searchParams.get('tz') || '').slice(0, 64);
     const prefersHindiScript = /^Asia\/(Kolkata|Calcutta)$/.test(userTz) || uiLang === 'hi';
-    if (!token) {
-      clientWs.close(4001, 'Authentication required');
-      return;
-    }
 
-    const payload = verifySessionToken(token);
+    let payload = preVerifiedMikoMeta.get(req) || null;
     if (!payload) {
-      clientWs.close(4001, 'Invalid session token');
-      return;
+      const token = url.searchParams.get('token');
+      if (!token) {
+        clientWs.close(4001, 'Authentication required');
+        return;
+      }
+      payload = verifySessionToken(token);
+      if (!payload) {
+        clientWs.close(4001, 'Invalid session token');
+        return;
+      }
     }
 
     const device = db
@@ -381,6 +481,35 @@ export function attachMikoVoiceServer(server: HttpServer): void {
     }
 
     const userId = profile.id;
+    let mikoSet = userMikoSockets.get(userId);
+    if (!mikoSet) {
+      mikoSet = new Set<WebSocket>();
+      userMikoSockets.set(userId, mikoSet);
+    }
+    while (mikoSet.size >= 2) {
+      const oldest = mikoSet.values().next().value as WebSocket | undefined;
+      if (!oldest) break;
+      mikoSet.delete(oldest);
+      try {
+        oldest.close(4008, 'Too many connections');
+      } catch {
+        try {
+          oldest.terminate();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    mikoSet.add(clientWs);
+    clientWs.once('close', () => {
+      const s = userMikoSockets.get(userId);
+      if (s) {
+        s.delete(clientWs);
+        if (s.size === 0) {
+          userMikoSockets.delete(userId);
+        }
+      }
+    });
     const apiKey = getDeepgramApiKey();
     if (!apiKey) {
       sendEndedAndClose(clientWs, 'unavailable');

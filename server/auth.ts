@@ -8,6 +8,15 @@ import {
   syncDeviceAndUserFromCloudByDeviceId,
   syncProfileFromCloudById,
 } from './cloudSync.ts';
+import {
+  createLimiter,
+  extractClientIp,
+  getSessionUserIdFast,
+  isUnderAttack,
+  recordSecurityBlock,
+  sendRateLimit429,
+  strike,
+} from './security.ts';
 
 let cachedSessionSecret: string | null = null;
 
@@ -475,6 +484,7 @@ export function requireAuth(req: AuthedRequest, res: Response, next: NextFunctio
   void (async () => {
     let userId: string | undefined;
     let deviceId: string | undefined;
+    let hadInvalidBearer = false;
 
     const header = req.headers.authorization;
     if (header && header.startsWith('Bearer ')) {
@@ -483,6 +493,8 @@ export function requireAuth(req: AuthedRequest, res: Response, next: NextFunctio
       if (payload) {
         userId = payload.sub;
         deviceId = payload.deviceId;
+      } else if (token.length > 0) {
+        hadInvalidBearer = true;
       }
     }
 
@@ -500,6 +512,11 @@ export function requireAuth(req: AuthedRequest, res: Response, next: NextFunctio
     }
 
     if (!userId || !deviceId) {
+      if (hadInvalidBearer) {
+        const ip = extractClientIp(req);
+        strike(ip, 2);
+        recordSecurityBlock('authFail', ip);
+      }
       res.status(401).json({ error: 'Authentication required.' });
       return;
     }
@@ -587,23 +604,30 @@ export function requireAdmin(req: AuthedRequest, res: Response, next: NextFuncti
   next();
 }
 
-// Sliding-window in-memory rate limiter
-const rateBuckets = new Map<string, number[]>();
-
+// Bounded token-bucket rate limiter (CGNAT-safe: keys by userId when authenticated, IP when anonymous)
 export function rateLimit(bucketKey: string, maxRequests: number, windowMs: number) {
+  const refillPerSec = maxRequests / Math.max(1, windowMs / 1000);
+  const limiter = createLimiter({
+    name: `route:${bucketKey}`,
+    capacity: maxRequests,
+    refillPerSec,
+  });
+
   return (req: Request, res: Response, next: NextFunction): void => {
-    const ip = req.ip || req.socket.remoteAddress || 'unknown';
-    const key = `${bucketKey}:${ip}`;
-    const now = Date.now();
-    const history = (rateBuckets.get(key) || []).filter((t) => now - t < windowMs);
-    if (history.length >= maxRequests) {
-      res.status(429).json({
-        error: 'Too many requests. Please wait a moment and try again.',
-      });
+    const ip = extractClientIp(req);
+    const userId = (req as AuthedRequest).userId || getSessionUserIdFast(req);
+    const key = userId ? `u:${userId}` : `ip:${ip}`;
+    const cost = !userId && isUnderAttack() ? 2 : 1;
+
+    const hit = limiter.take(key, cost);
+    if (!hit.ok) {
+      if (!userId) {
+        strike(ip, 1);
+      }
+      recordSecurityBlock('429', ip);
+      sendRateLimit429(res, hit.retryAfterSec);
       return;
     }
-    history.push(now);
-    rateBuckets.set(key, history);
     next();
   };
 }

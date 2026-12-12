@@ -28,23 +28,30 @@ interface TestResult {
   error?: string;
 }
 
-/** Live view of the Poop💩 (beta) key pool: which key serves how many users, plus a one-click key test. */
+/** Live view of the Nova (SubQ AI) & Poop (beta) key pools: which key serves how many users, plus one-click key test. */
 export function AdminPoopKeyPoolPanel() {
   const { showToast } = useToast();
+  const [selectedPool, setSelectedPool] = useState<'nova' | 'poop'>('nova');
   const [pool, setPool] = useState<PoolResponse | null>(null);
   const [testing, setTesting] = useState(false);
   const [tests, setTests] = useState<Record<number, TestResult>>({});
 
+  const endpointPrefix =
+    selectedPool === 'nova'
+      ? '/khuljasimsim/translate/nova-key-pool'
+      : '/khuljasimsim/translate/poop-key-pool';
+
   const load = useCallback(async () => {
     try {
-      const res = await adminApiRequest<PoolResponse>('/khuljasimsim/translate/poop-key-pool');
+      const res = await adminApiRequest<PoolResponse>(endpointPrefix);
       setPool(res);
     } catch {
       // keep the last known state
     }
-  }, []);
+  }, [endpointPrefix]);
 
   useEffect(() => {
+    setTests({});
     void load();
     const id = window.setInterval(() => void load(), 5000);
     return () => window.clearInterval(id);
@@ -53,7 +60,7 @@ export function AdminPoopKeyPoolPanel() {
   const runTest = async () => {
     setTesting(true);
     try {
-      const res = await adminApiRequest<{ results: TestResult[] }>('/khuljasimsim/translate/poop-key-pool/test', {
+      const res = await adminApiRequest<{ results: TestResult[] }>(`${endpointPrefix}/test`, {
         method: 'POST',
         body: JSON.stringify({}),
       });
@@ -61,7 +68,8 @@ export function AdminPoopKeyPoolPanel() {
       for (const r of res.results || []) map[r.slot] = r;
       setTests(map);
       const okCount = (res.results || []).filter((r) => r.ok).length;
-      showToast(`${okCount} of ${(res.results || []).length} Poop keys are working.`, okCount ? 'success' : 'error');
+      const label = selectedPool === 'nova' ? 'Nova' : 'Poop';
+      showToast(`${okCount} of ${(res.results || []).length} ${label} keys are working.`, okCount ? 'success' : 'error');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Key test failed.', 'error');
     } finally {
@@ -77,13 +85,37 @@ export function AdminPoopKeyPoolPanel() {
         <div>
           <h3 className="text-sm font-semibold text-slate-900 dark:text-white flex items-center gap-2">
             <Layers className="w-4 h-4 text-[#00A884]" />
-            Poop (beta) Key Pool
+            {selectedPool === 'nova' ? 'Nova (SubQ AI) Key Pool' : 'Poop (beta) Key Pool'}
           </h3>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
             Each new user gets the least busy key. Users who share a key split its {pool?.capacity ?? '…'} parallel requests.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#202C33] p-0.5">
+            <button
+              type="button"
+              onClick={() => setSelectedPool('nova')}
+              className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors ${
+                selectedPool === 'nova'
+                  ? 'bg-[#00A884] text-white'
+                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              Nova (Free ON)
+            </button>
+            <button
+              type="button"
+              onClick={() => setSelectedPool('poop')}
+              className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors ${
+                selectedPool === 'poop'
+                  ? 'bg-amber-600 text-white'
+                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              Poop (Free OFF)
+            </button>
+          </div>
           <button
             type="button"
             onClick={() => void load()}

@@ -102,9 +102,27 @@ import {
   getAllKiraApiKeys,
   getKiraKeyPoolStatus,
   kiraKeySlotNumber,
+  withNovaKeyLease,
+  releaseNovaJob,
+  parkNovaKey,
+  hasHealthyNovaKey,
+  getConfiguredNovaKeyNames,
+  getFirstNovaApiKey,
+  getAllNovaApiKeys,
+  getNovaKeyPoolStatus,
+  novaKeySlotNumber,
 } from './kiraKeyPool.ts';
+import {
+  checkAiLimitByKey,
+  checkTranslateStartLimit,
+  extractClientIp,
+  getSessionUserIdFast,
+  recordSecurityBlock,
+  sendRateLimit429,
+  strike,
+} from './security.ts';
 
-export type BuiltInTier = 'pro' | 'lite_pro' | 'lite_max' | 'spitze' | 'bunny' | 'poop';
+export type BuiltInTier = 'pro' | 'lite_pro' | 'lite_max' | 'spitze' | 'bunny' | 'poop' | 'nova';
 export type EngineTier = BuiltInTier | `custom_${string}`;
 export type TranslationMode = 'bilingual' | 'only';
 
@@ -113,11 +131,19 @@ export function isCustomTier(t: string): t is `custom_${string}` {
 }
 
 export function isBuiltInTier(t: string): t is BuiltInTier {
-  return t === 'pro' || t === 'lite_pro' || t === 'lite_max' || t === 'spitze' || t === 'bunny' || t === 'poop';
+  return (
+    t === 'pro' ||
+    t === 'lite_pro' ||
+    t === 'lite_max' ||
+    t === 'spitze' ||
+    t === 'bunny' ||
+    t === 'poop' ||
+    t === 'nova'
+  );
 }
 
 export function isJsonPipelineTier(t: string): boolean {
-  return t === 'poop' || isCustomTier(t);
+  return t === 'poop' || t === 'nova' || isCustomTier(t);
 }
 
 // Strictly masked labels for user-facing studio & API responses (NEVER reveal underlying AI/provider)
@@ -128,6 +154,7 @@ const TIER_PUBLIC_LABELS: Record<BuiltInTier, string> = {
   spitze: 'Spitze',
   bunny: 'Bunny',
   poop: 'Poop💩 (beta)',
+  nova: 'Nova',
 };
 
 // Admin-only labels shown inside /khuljasimsim so admin always knows which AI powers each tier
@@ -137,7 +164,8 @@ const ADMIN_TIER_LABELS: Record<BuiltInTier, string> = {
   lite_max: 'Lite Max (DeepL API)',
   spitze: 'Spitze (Groq 2nd Key)',
   bunny: 'Bunny (A2Agent DeepSeek)',
-  poop: 'Poop💩 (beta) (Kira)',
+  poop: 'Poop💩 (beta) (Kira · Free OFF)',
+  nova: 'Nova (SubQ AI · Free Daily Active)',
 };
 
 export function getTierPublicLabel(t: string): string {
@@ -271,15 +299,8 @@ export interface TranslateClientContext {
 }
 
 export function getClientIpHash(req: Request): string | null {
-  const rawIp =
-    (typeof req.ip === 'string' && req.ip) ||
-    (typeof req.headers['x-forwarded-for'] === 'string'
-      ? req.headers['x-forwarded-for'].split(',')[0]?.trim()
-      : '') ||
-    req.socket?.remoteAddress ||
-    '';
-  const normalized = rawIp.replace(/^::ffff:/i, '').trim();
-  if (!normalized) return null;
+  const normalized = extractClientIp(req);
+  if (!normalized || normalized === 'unknown') return null;
   return hashSecretSha256(`p2p-ip-v1:${normalized}`);
 }
 
@@ -1406,6 +1427,64 @@ function getKiraCredentials(): { apiKey: string; endpointUrl: string } {
   return { apiKey, endpointUrl };
 }
 
+function getNovaModelId(): string {
+  return getEngineConfig('nova').model || (process.env.NOVA_MODEL || '').trim() || 'subq-savant-1.4';
+}
+
+function getNovaReasoningEffort(): KiraReasoningEffort {
+  const cfg = getEngineConfig('nova');
+  if (cfg.reasoningEffort === 'low' || cfg.reasoningEffort === 'medium' || cfg.reasoningEffort === 'high') {
+    return cfg.reasoningEffort;
+  }
+  const raw = process.env.NOVA_REASONING_EFFORT?.trim().toLowerCase();
+  if (raw === 'low' || raw === 'medium' || raw === 'high') {
+    return raw;
+  }
+  return 'medium'; // NEVER "minimal"
+}
+
+function getNovaConcurrency(): number {
+  const cfg = getEngineConfig('nova');
+  if (typeof cfg.concurrency === 'number' && cfg.concurrency >= 1 && cfg.concurrency <= 8) {
+    return cfg.concurrency;
+  }
+  const raw = Number.parseInt(process.env.NOVA_CONCURRENCY || '8', 10);
+  if (!Number.isFinite(raw)) return 8;
+  return Math.min(8, Math.max(1, raw));
+}
+
+function resolveNovaEndpointUrl(): string {
+  const raw = (process.env.NOVA_API_URL || process.env.NOVA_BASE_URL || '').trim() || 'https://api.subq.ai/v1';
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new KiraFatalConfigError('Nova translation engine URL is invalid.');
+  }
+  if (parsed.protocol !== 'https:' && parsed.hostname !== 'localhost' && parsed.hostname !== '127.0.0.1') {
+    throw new KiraFatalConfigError('Nova translation engine URL must use HTTPS.');
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/, '');
+  if (cleanPath.endsWith('/chat/completions') || cleanPath.endsWith('/completions')) {
+    return parsed.toString();
+  }
+  if (cleanPath.endsWith('/v1')) {
+    parsed.pathname = `${cleanPath}/chat/completions`;
+    return parsed.toString();
+  }
+  parsed.pathname = `${cleanPath}/v1/chat/completions`;
+  return parsed.toString();
+}
+
+function getNovaCredentials(): { apiKey: string; endpointUrl: string } {
+  const apiKey = getFirstNovaApiKey();
+  if (!apiKey) {
+    throw new KiraFatalConfigError('Nova translation engine API credentials are not configured on the server.');
+  }
+  const endpointUrl = resolveNovaEndpointUrl();
+  return { apiKey, endpointUrl };
+}
+
 function stripMarkdownJsonFences(raw: string): string {
   return raw
     .replace(/^\s*```(?:json)?\s*/i, '')
@@ -1657,15 +1736,18 @@ export function validateAndParseKiraBatch(
   };
 }
 
-async function callKiraStreamingOnce(params: {
-  systemPrompt: string;
-  userPrompt: string;
-  controller: { paused: boolean; cancelled: boolean };
-  draftOverride?: Partial<EngineConfig>;
-  /** Key chosen by the Poop key pool. Defaults to the first configured key. */
-  apiKeyOverride?: string;
-}): Promise<string> {
-  const creds = getKiraCredentials();
+async function callPoolEngineStreamingOnce(
+  engine: 'poop' | 'nova',
+  params: {
+    systemPrompt: string;
+    userPrompt: string;
+    controller: { paused: boolean; cancelled: boolean };
+    draftOverride?: Partial<EngineConfig>;
+    apiKeyOverride?: string;
+  }
+): Promise<string> {
+  const displayLabel = engine === 'nova' ? 'Nova' : 'Poop💩 (beta)';
+  const creds = engine === 'nova' ? getNovaCredentials() : getKiraCredentials();
   const apiKey = params.apiKeyOverride || creds.apiKey;
   const endpointUrl = creds.endpointUrl;
 
@@ -1697,13 +1779,15 @@ async function callKiraStreamingOnce(params: {
       throw new Error(params.controller.cancelled ? 'JOB_CANCELLED' : 'JOB_PAUSED');
     }
 
-    const savedCfg = getEngineConfig('poop');
+    const savedCfg = getEngineConfig(engine);
     const cfg = params.draftOverride ? { ...savedCfg, ...params.draftOverride } : savedCfg;
+    const defaultModelId = engine === 'nova' ? getNovaModelId() : getKiraModelId();
+    const defaultEffort = engine === 'nova' ? getNovaReasoningEffort() : getKiraReasoningEffort();
     const payload = {
-      model: cfg.model || getKiraModelId(),
+      model: cfg.model || defaultModelId,
       stream: true,
       temperature: cfg.temperature ?? 0.3,
-      reasoning_effort: cfg.reasoningEffort || getKiraReasoningEffort(),
+      reasoning_effort: cfg.reasoningEffort || defaultEffort,
       messages: [
         { role: 'system', content: params.systemPrompt },
         { role: 'user', content: params.userPrompt },
@@ -1730,7 +1814,7 @@ async function callKiraStreamingOnce(params: {
       const errBody = new TextDecoder('utf-8').decode(errBytes);
       if (res.status === 401 || res.status === 403) {
         const authErr = new KiraFatalConfigError(
-          'Poop💩 (beta) translation engine API credentials are invalid or unauthorized.'
+          `${displayLabel} translation engine API credentials are invalid or unauthorized.`
         );
         authErr.authFailed = true;
         throw authErr;
@@ -1751,13 +1835,13 @@ async function callKiraStreamingOnce(params: {
         ? parsed.choices[0].message.content
         : '';
       if (!content.trim()) {
-        throw new Error('Empty response returned by Poop💩 (beta) translation engine.');
+        throw new Error(`Empty response returned by ${displayLabel} translation engine.`);
       }
       return content;
     }
 
     if (!res.body) {
-      throw new Error('Empty SSE stream body returned by Poop💩 (beta) translation engine.');
+      throw new Error(`Empty SSE stream body returned by ${displayLabel} translation engine.`);
     }
 
     const reader = res.body.getReader();
@@ -1790,7 +1874,7 @@ async function callKiraStreamingOnce(params: {
               ? chunk.error
               : typeof chunk.error.message === 'string'
                 ? chunk.error.message
-                : 'Poop💩 (beta) stream error';
+                : `${displayLabel} stream error`;
           streamErrorMsg = msg;
         }
         const deltaContent = chunk?.choices?.[0]?.delta?.content;
@@ -1836,21 +1920,43 @@ async function callKiraStreamingOnce(params: {
     }
 
     if (!accumulatedContent.trim()) {
-      throw new Error(streamErrorMsg || 'Empty streamed content from Poop💩 (beta) translation engine.');
+      throw new Error(streamErrorMsg || `Empty streamed content from ${displayLabel} translation engine.`);
     }
     return accumulatedContent;
   } catch (err) {
     if (params.controller.cancelled) throw new Error('JOB_CANCELLED');
     if (params.controller.paused) throw new Error('JOB_PAUSED');
     if (err instanceof KiraFatalConfigError) throw err;
-    if (connectTimedOut) throw new Error('ETIMEDOUT: Poop💩 (beta) connect timeout after 30s');
-    if (totalTimedOut) throw new Error('ETIMEDOUT: Poop💩 (beta) stream timeout after 300s');
+    if (connectTimedOut) throw new Error(`ETIMEDOUT: ${displayLabel} connect timeout after 30s`);
+    if (totalTimedOut) throw new Error(`ETIMEDOUT: ${displayLabel} stream timeout after 300s`);
     throw err;
   } finally {
     clearTimeout(connectTimer);
     clearTimeout(totalTimer);
     clearInterval(pauseWatch);
   }
+}
+
+async function callKiraStreamingOnce(params: {
+  systemPrompt: string;
+  userPrompt: string;
+  controller: { paused: boolean; cancelled: boolean };
+  draftOverride?: Partial<EngineConfig>;
+  /** Key chosen by the Poop key pool. Defaults to the first configured key. */
+  apiKeyOverride?: string;
+}): Promise<string> {
+  return callPoolEngineStreamingOnce('poop', params);
+}
+
+async function callNovaStreamingOnce(params: {
+  systemPrompt: string;
+  userPrompt: string;
+  controller: { paused: boolean; cancelled: boolean };
+  draftOverride?: Partial<EngineConfig>;
+  /** Key chosen by the Nova key pool. Defaults to the first configured key. */
+  apiKeyOverride?: string;
+}): Promise<string> {
+  return callPoolEngineStreamingOnce('nova', params);
 }
 
 async function callKiraWithRetry<T>(params: {
@@ -2595,6 +2701,49 @@ async function callKiraPooled(p: {
   });
 }
 
+async function callNovaPooled(p: {
+  systemPrompt: string;
+  userPrompt: string;
+  controller: { paused: boolean; cancelled: boolean };
+}): Promise<string> {
+  return withNovaKeyLease(p.controller, getNovaConcurrency(), async (apiKey, keyName) => {
+    try {
+      return await callNovaStreamingOnce({ ...p, apiKeyOverride: apiKey || undefined });
+    } catch (err) {
+      if (keyName && err instanceof KiraFatalConfigError && err.authFailed) {
+        parkNovaKey(keyName, 10 * 60_000, 'key rejected');
+        if (hasHealthyNovaKey()) {
+          throw new Error('Nova key unavailable, retrying on another key.');
+        }
+      }
+      const status = (err as { httpStatus?: number } | null)?.httpStatus;
+      if (keyName && status === 429) {
+        parkNovaKey(keyName, 30_000, 'rate limited');
+      }
+      throw err;
+    }
+  });
+}
+
+function novaRuntime(): JsonEngineRuntime {
+  return {
+    callOnce: async (p) => callNovaPooled(p),
+    concurrency: getNovaConcurrency(),
+    batchParagraphs: 3,
+    batchMaxChars: 2000,
+    maxRetries: 4,
+    buildSystemPrompt: (src, tgt, gloss) =>
+      buildEngineSystemPrompt('nova', { sourceLanguage: src, targetLanguage: tgt, glossaryText: gloss }),
+    glossarySystemPrompt: (tgt) =>
+      fillPromptPlaceholders(getEngineConfig('nova').glossaryPrompt || getDefaultGlossaryPrompt('nova'), {
+        targetLanguage: tgt,
+        isPoopOrJson: true,
+      }),
+    label: 'Nova',
+    engineId: 'nova',
+  };
+}
+
 function kiraRuntime(): JsonEngineRuntime {
   return {
     callOnce: async (p) => callKiraPooled(p),
@@ -2647,6 +2796,9 @@ function customRuntime(engine: CustomEngine): JsonEngineRuntime {
 }
 
 export function getJsonRuntime(tier: EngineTier): JsonEngineRuntime {
+  if (tier === 'nova') {
+    return novaRuntime();
+  }
   if (tier === 'poop') {
     return kiraRuntime();
   }
@@ -2814,7 +2966,7 @@ async function runJsonBatchTranslation(params: {
       }
       const errMsg = singleErr instanceof Error ? singleErr.message : String(singleErr || 'Unknown error');
       lastErrorReason = errMsg
-        .replace(/stealth-tinsel-alpha|kira/gi, 'engine')
+        .replace(/stealth-tinsel-alpha|subq(?:\.ai)?|kira/gi, 'engine')
         .slice(0, 180);
       console.warn(
         `[translate-json] Single paragraph ${item.id} failed after retries:`,
@@ -2960,7 +3112,7 @@ async function runJsonBatchTranslation(params: {
             const bMsg = batchErr instanceof Error ? batchErr.message : String(batchErr || '');
             console.warn(
               `[translate-json] Batch fallback -> retrying ${remainingItems.length}/${batchItems.length} remaining paragraphs:`,
-              bMsg.replace(/stealth-tinsel-alpha|kira/gi, 'engine').slice(0, 160)
+              bMsg.replace(/stealth-tinsel-alpha|subq(?:\.ai)?|kira/gi, 'engine').slice(0, 160)
             );
             for (const item of remainingItems) {
               await translateOneItemAlone(item, continuity);
@@ -3541,6 +3693,7 @@ async function runWithAutoResume(jobId: string): Promise<void> {
     }
   } finally {
     releaseKiraJob(controller);
+    releaseNovaJob(controller);
     activeJobControllers.delete(jobId);
     lastJobMetaCloudSyncAt.delete(jobId);
     lastCheckpointCloudSyncAt.delete(jobId);
@@ -3744,6 +3897,52 @@ export function createTranslateRouter(): express.Router {
     next();
   });
 
+  const enforceTranslateAiLimit = (
+    req: Request,
+    res: Response,
+    next: express.NextFunction
+  ): void => {
+    const ip = extractClientIp(req);
+    const fastUserId = getSessionUserIdFast(req);
+    const devHash = !fastUserId ? getExistingDeviceHash(req) : null;
+    const key = fastUserId ? `u:${fastUserId}` : devHash ? `d:${devHash}` : `ip:${ip}`;
+    const isAnon = !fastUserId;
+    const aiCheck = checkAiLimitByKey(key, { isAnonymous: isAnon });
+    if (!aiCheck.ok) {
+      if (isAnon && !devHash) strike(ip, 1);
+      recordSecurityBlock('aiLimit', ip);
+      sendRateLimit429(
+        res,
+        aiCheck.retryAfterSec,
+        aiCheck.reason === 'daily'
+          ? 'Daily translation limit reached. Please try again tomorrow.'
+          : undefined
+      );
+      return;
+    }
+    next();
+  };
+
+  const enforceTranslateStartJobLimit = (
+    req: Request,
+    res: Response,
+    next: express.NextFunction
+  ): void => {
+    const ip = extractClientIp(req);
+    const fastUserId = getSessionUserIdFast(req);
+    const devHash = !fastUserId ? getExistingDeviceHash(req) : null;
+    const key = fastUserId ? `u:${fastUserId}` : devHash ? `d:${devHash}` : `ip:${ip}`;
+    const isAnon = !fastUserId;
+    const hit = checkTranslateStartLimit(key, isAnon);
+    if (!hit.ok) {
+      if (isAnon && !devHash) strike(ip, 1);
+      recordSecurityBlock('aiLimit', ip);
+      sendRateLimit429(res, hit.retryAfterSec);
+      return;
+    }
+    next();
+  };
+
   router.get('/session', async (req, res) => {
     const deviceHash = getOrProvisionDeviceHash(req, res);
     const userId = await getAuthenticatedUserId(req);
@@ -3775,11 +3974,11 @@ export function createTranslateRouter(): express.Router {
     if (row.assigned_user_id) {
       if (!currentUserId || !timingSafeEqualStr(row.assigned_user_id, currentUserId)) {
         res.status(403).json({
-          error: 'This daily Poop💩 (beta) key belongs to another account. Ask Miko for your own key!',
+          error: `This daily ${getTierPublicLabel(row.tier)} key belongs to another account. Ask Miko for your own key!`,
         });
         return;
       }
-      // Enforce 24-hour rolling anti-laundering cooldown on free daily Poop keys across accounts/device/IP
+      // Enforce 24-hour rolling anti-laundering cooldown on free daily keys across accounts/device/IP
       const activeBlock = findActiveFreeCooldown({
         userId: currentUserId,
         deviceHash,
@@ -3789,7 +3988,7 @@ export function createTranslateRouter(): express.Router {
       if (activeBlock) {
         const remSecs = Math.max(0, Math.floor((Date.parse(activeBlock.cooldown_until) - Date.now()) / 1000));
         res.status(403).json({
-          error: `A free Poop💩 (beta) pass was already used recently on this account, device, or network. Please wait ${formatCooldownRemaining(remSecs)} before activating another free key.`,
+          error: `A free ${getTierPublicLabel(row.tier)} pass was already used recently on this account, device, or network. Please wait ${formatCooldownRemaining(remSecs)} before activating another free key.`,
         });
         return;
       }
@@ -3865,8 +4064,8 @@ export function createTranslateRouter(): express.Router {
       void rememberFactDirect({
         userId: targetUserId,
         kind: 'event',
-        provenance: `poop-redeem:${row.id}`,
-        fact: `User activated and used their free Poop (beta) translation pass at ${nowIso}. Their next free pass cooldown lasts 24 hours until ${cooldownUntilIso}.`,
+        provenance: `free-redeem:${row.id}`,
+        fact: `User activated and used their free ${getTierPublicLabel(row.tier)} translation pass at ${nowIso}. Their next free pass cooldown lasts 24 hours until ${cooldownUntilIso}.`,
       }).catch(() => {});
     }
 
@@ -3875,47 +4074,58 @@ export function createTranslateRouter(): express.Router {
     res.json({ ok: true, access });
   });
 
-  // Daily free "Poop💩 (beta)" key status & issuance via Miko (24h rolling cooldown, anti-laundering)
+  // Daily free "Nova" key status & issuance via Miko (Poop free daily pass is OFF; 24h rolling cooldown)
   router.get('/daily-poop-key', async (req, res) => {
-    const userId = await getAuthenticatedUserId(req);
-    if (!userId) {
-      res.status(401).json({ error: 'Sign in required to view your daily Poop💩 (beta) key.' });
-      return;
+    try {
+      const userId = await getAuthenticatedUserId(req);
+      if (!userId) {
+        res.status(401).json({ error: 'Sign in required to view your daily Nova key.' });
+        return;
+      }
+      if (isCloudSqlActive()) {
+        await syncTranslateDataFromCloud();
+      }
+      const ctx = extractTranslateClientContext(req);
+      res.json(getDailyPoopKeyStatus(userId, ctx));
+    } catch (err) {
+      console.error('[translate-nova] GET /daily-poop-key error:', err);
+      res.status(500).json({ error: 'Unable to load daily Nova key status.' });
     }
-    if (isCloudSqlActive()) {
-      await syncTranslateDataFromCloud();
-    }
-    const ctx = extractTranslateClientContext(req);
-    res.json(getDailyPoopKeyStatus(userId, ctx));
   });
 
   router.post(
     '/daily-poop-key',
     rateLimit('translate_daily_poop', 20, 10 * 60 * 1000),
+    enforceTranslateAiLimit,
     async (req, res) => {
-      const userId = await getAuthenticatedUserId(req);
-      if (!userId) {
-        res.status(401).json({
-          error: 'Please sign in to ask Miko for your daily free Poop💩 (beta) translation key.',
-        });
-        return;
-      }
-
-      if (isCloudSqlActive()) {
-        await syncTranslateDataFromCloud();
-      }
-      const ctx = extractTranslateClientContext(req, res);
-      const result = claimOrGetDailyPoopKey(userId, ctx);
       try {
-        const companionMod = await import('./companion.ts');
-        await companionMod.deliverDailyPoopKeyMessageToUser(userId, result);
+        const userId = await getAuthenticatedUserId(req);
+        if (!userId) {
+          res.status(401).json({
+            error: 'Please sign in to ask Miko for your daily free Nova translation key.',
+          });
+          return;
+        }
+
+        if (isCloudSqlActive()) {
+          await syncTranslateDataFromCloud();
+        }
+        const ctx = extractTranslateClientContext(req, res);
+        const result = claimOrGetDailyPoopKey(userId, ctx);
+        try {
+          const companionMod = await import('./companion.ts');
+          await companionMod.deliverDailyPoopKeyMessageToUser(userId, result);
+        } catch (err) {
+          console.warn(
+            '[translate-nova] Miko chat delivery warning:',
+            err instanceof Error ? err.message : err
+          );
+        }
+        res.json(result);
       } catch (err) {
-        console.warn(
-          '[translate-poop] Miko chat delivery warning:',
-          err instanceof Error ? err.message : err
-        );
+        console.error('[translate-nova] POST /daily-poop-key error:', err);
+        res.status(500).json({ error: 'Unable to issue daily Nova key right now.' });
       }
-      res.json(result);
     }
   );
 
@@ -3980,7 +4190,7 @@ export function createTranslateRouter(): express.Router {
     });
   });
 
-  router.post('/upload', async (req, res) => {
+  router.post('/upload', enforceTranslateAiLimit, async (req, res) => {
     const deviceHash = getOrProvisionDeviceHash(req, res);
     const ownerUserId = await getAuthenticatedUserId(req);
     uploadEpubMiddleware.single('epub')(req, res, async (err: unknown) => {
@@ -4017,7 +4227,7 @@ export function createTranslateRouter(): express.Router {
     });
   });
 
-  router.post('/sample', async (req, res) => {
+  router.post('/sample', enforceTranslateAiLimit, async (req, res) => {
     try {
       const deviceHash = getOrProvisionDeviceHash(req, res);
       const ownerUserId = await getAuthenticatedUserId(req);
@@ -4312,7 +4522,7 @@ export function createTranslateRouter(): express.Router {
     res.json({ job: serializeJobSummary(updated, checkpoint) });
   });
 
-  router.post('/jobs/:jobId/start', async (req, res) => {
+  router.post('/jobs/:jobId/start', enforceTranslateStartJobLimit, enforceTranslateAiLimit, async (req, res) => {
     const owned = await verifyJobOwnershipAsync(req, req.params.jobId);
     if (!owned) {
       res.status(404).json({ error: 'Translation job not found.' });
@@ -4624,7 +4834,7 @@ export interface DailyPoopKeyStatus {
   blockedByDeviceOrIp: boolean;
   code: string | null;
   codeId: string | null;
-  tier: 'poop';
+  tier: 'nova' | 'poop';
   tierLabel: string;
   durationMinutes: number;
   isPremium: boolean;
@@ -4817,8 +5027,8 @@ function hydrateDailyPoopClaimStatus(
       blockedByDeviceOrIp: true,
       code: null,
       codeId: null,
-      tier: 'poop',
-      tierLabel: TIER_PUBLIC_LABELS.poop,
+      tier: 'nova',
+      tierLabel: TIER_PUBLIC_LABELS.nova,
       durationMinutes: currentPremium ? 120 : 60,
       isPremium: currentPremium,
       redeemed: true,
@@ -4843,8 +5053,8 @@ function hydrateDailyPoopClaimStatus(
       blockedByDeviceOrIp: false,
       code: null,
       codeId: null,
-      tier: 'poop',
-      tierLabel: TIER_PUBLIC_LABELS.poop,
+      tier: 'nova',
+      tierLabel: TIER_PUBLIC_LABELS.nova,
       durationMinutes: currentPremium ? 120 : 60,
       isPremium: currentPremium,
       redeemed: false,
@@ -4882,6 +5092,7 @@ function hydrateDailyPoopClaimStatus(
   // NEVER expose/re-display the key once it has been redeemed/used or expired!
   const alreadyUsed = redeemed || isExpired;
   const visibleCode = !alreadyUsed ? codeRow?.code || claim.code : null;
+  const claimTier: 'nova' | 'poop' = codeRow?.tier === 'poop' ? 'poop' : 'nova';
 
   return {
     claimDay: claim.claim_day,
@@ -4892,8 +5103,8 @@ function hydrateDailyPoopClaimStatus(
     blockedByDeviceOrIp: false,
     code: visibleCode,
     codeId: claim.code_id,
-    tier: 'poop',
-    tierLabel: TIER_PUBLIC_LABELS.poop,
+    tier: claimTier,
+    tierLabel: TIER_PUBLIC_LABELS[claimTier],
     durationMinutes: codeRow?.duration_minutes ?? claim.duration_minutes,
     isPremium: Boolean(claim.is_premium_at_claim) || currentPremium,
     redeemed,
@@ -4988,20 +5199,20 @@ export function claimOrGetDailyPoopKey(
     }
 
     const codeId = crypto.randomUUID();
-    let codeStr = generateHumanReadableCode('POOP');
+    let codeStr = generateHumanReadableCode('NOVA');
     while (db.prepare('SELECT 1 FROM translate_access_codes WHERE code = ?').get(codeStr)) {
-      codeStr = generateHumanReadableCode('POOP');
+      codeStr = generateHumanReadableCode('NOVA');
     }
 
     const label = isPremium
-      ? 'Miko Daily Poop💩 (Premium 2h)'
-      : 'Miko Daily Poop💩 (Basic 1h)';
+      ? 'Miko Daily Nova (Premium 2h)'
+      : 'Miko Daily Nova (Basic 1h)';
 
     db.prepare(
       `INSERT INTO translate_access_codes (
         id, code, tier, duration_minutes, label, status,
         redeemed_by_device_hash, redeemed_at, expires_at, assigned_user_id, created_at, updated_at
-      ) VALUES (?, ?, 'poop', ?, ?, 'live', NULL, NULL, NULL, ?, ?, ?)`
+      ) VALUES (?, ?, 'nova', ?, ?, 'live', NULL, NULL, NULL, ?, ?, ?)`
     ).run(codeId, codeStr, durationMinutes, label, userId, nowIso, nowIso);
 
     const claimId = crypto.randomUUID();
@@ -5046,8 +5257,8 @@ export function claimOrGetDailyPoopKey(
     void rememberFactDirect({
       userId,
       kind: 'event',
-      provenance: `poop-claim:${codeId}`,
-      fact: `User claimed their free daily Poop (beta) translation key (${isPremium ? '2 hours Premium' : '1 hour Basic'}) at ${nowIso}. Strictly 1 free key per 24-hour cooldown until ${cooldownUntilIso}.`,
+      provenance: `nova-claim:${codeId}`,
+      fact: `User claimed their free daily Nova translation key (${isPremium ? '2 hours Premium' : '1 hour Basic'}) at ${nowIso}. Strictly 1 free key per 24-hour cooldown until ${cooldownUntilIso}. Poop free daily pass is OFF.`,
     }).catch(() => {});
 
     return hydrateDailyPoopClaimStatus(userId, createdClaim, {
@@ -5159,6 +5370,47 @@ export function createKhuljasimsimTranslateRouter(): express.Router {
     res.json({ results });
   });
 
+  // Nova (SubQ AI · Free Daily) key pool: live usage per key
+  router.get('/nova-key-pool', (_req, res) => {
+    const capacity = getNovaConcurrency();
+    res.json({ capacity, keys: getNovaKeyPoolStatus(capacity) });
+  });
+
+  // Nova key pool: send one tiny request with every configured key
+  router.post('/nova-key-pool/test', async (_req, res) => {
+    const names = getConfiguredNovaKeyNames();
+    const allKeys = getAllNovaApiKeys();
+    const results = await Promise.all(
+      names.map(async (name) => {
+        const started = Date.now();
+        const ctrl = { paused: false, cancelled: false };
+        const timer = setTimeout(() => {
+          ctrl.cancelled = true;
+        }, 45_000);
+        try {
+          await callNovaStreamingOnce({
+            systemPrompt: 'Reply with the single word OK.',
+            userPrompt: 'OK',
+            controller: ctrl,
+            apiKeyOverride: (process.env[name] || '').trim(),
+          });
+          return { slot: novaKeySlotNumber(name), ok: true, ms: Date.now() - started };
+        } catch (err) {
+          const raw = ctrl.cancelled ? 'No answer within 45 seconds.' : err instanceof Error ? err.message : String(err);
+          return {
+            slot: novaKeySlotNumber(name),
+            ok: false,
+            ms: Date.now() - started,
+            error: scrubSecretsFromString(raw, allKeys).slice(0, 300),
+          };
+        } finally {
+          clearTimeout(timer);
+        }
+      })
+    );
+    res.json({ results });
+  });
+
   // Mount Admin Translation Engine management routes
   router.use(
     '/engines',
@@ -5169,6 +5421,12 @@ export function createKhuljasimsimTranslateRouter(): express.Router {
       resolveKiraEndpointUrl,
       getKiraCredentials,
       callKiraStreamingOnce,
+      getNovaModelId,
+      getNovaReasoningEffort,
+      getNovaConcurrency,
+      resolveNovaEndpointUrl,
+      getNovaCredentials,
+      callNovaStreamingOnce,
       validateAndParseKiraBatch,
       buildKiraUserPrompt,
       callGemini,
@@ -5201,6 +5459,9 @@ export function createKhuljasimsimTranslateRouter(): express.Router {
           getFirstKiraApiKey() &&
             (process.env.KIRA_API_URL?.trim() || process.env.KIRA_BASE_URL?.trim())
         ),
+        novaConfigured: Boolean(getFirstNovaApiKey()),
+        poopFreeEnabled: false,
+        freeDailyTier: 'nova',
         b2Configured: isB2Configured(),
         engineModels: {
           pro: getEngineConfig('pro').model || TIER_TO_MODEL.pro,
@@ -5208,6 +5469,7 @@ export function createKhuljasimsimTranslateRouter(): express.Router {
           spitze: getEngineConfig('spitze').model || SPITZE_MODEL_PRIORITY[0],
           bunny: getEngineConfig('bunny').model || BUNNY_MODEL_PRIORITY[0],
           poop: getKiraModelId(),
+          nova: getNovaModelId(),
         },
       },
     });

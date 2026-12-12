@@ -27,7 +27,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { getAuthToken } from '../lib/api.ts';
+import { getAuthToken, notifyRateLimited, parseRetryAfterHeader } from '../lib/api.ts';
 import { useToast } from '../context/ToastContext.tsx';
 import { useBackHandler } from '../hooks/useBackHandler.ts';
 
@@ -69,7 +69,7 @@ interface DailyPoopKeyStatus {
   blockedByDeviceOrIp?: boolean;
   code: string | null;
   codeId: string | null;
-  tier: 'poop';
+  tier: 'nova' | 'poop';
   tierLabel: string;
   durationMinutes: number;
   isPremium: boolean;
@@ -239,12 +239,20 @@ async function fetchJson<T>(url: string, options: RequestInit = {}): Promise<T> 
     credentials: 'include',
   });
   if (!res.ok) {
-    let msg = `Request failed (${res.status})`;
+    const retryAfterSec =
+      res.status === 429 ? parseRetryAfterHeader(res.headers.get('Retry-After')) : null;
+    let msg =
+      res.status === 429
+        ? 'Too many requests. Please wait a moment and try again.'
+        : `Request failed (${res.status})`;
     try {
       const data = (await res.json()) as { error?: string };
       if (data.error) msg = data.error;
     } catch {
       // Ignore
+    }
+    if (res.status === 429) {
+      notifyRateLimited(retryAfterSec, msg);
     }
     throw new Error(msg);
   }
@@ -481,7 +489,7 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
       });
       if (res.status === 401) {
         setDailyPoopAuthRequired(true);
-        showToast('Please sign in first to ask Miko for your daily Poop💩 (beta) key.', 'info');
+        showToast('Please sign in first to ask Miko for your daily Nova translation key.', 'info');
         return;
       }
       if (!res.ok) {
@@ -497,21 +505,21 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
       const cdLabel = formatCooldownLabel(data.cooldownRemainingSeconds);
       if (data.blockedByDeviceOrIp) {
         showToast(
-          `A free Poop💩 (beta) pass was already used on this device/network. Please wait ${cdLabel} (24h cooldown).`,
+          `A free Nova pass was already used on this device/network. Please wait ${cdLabel} (24h cooldown).`,
           'info'
         );
       } else if (data.alreadyUsed || data.isExpired || !data.code) {
         showToast(
-          `Your free Poop💩 (beta) pass was already used. Next free key unlocks in ${cdLabel} (24h cooldown).`,
+          `Your free Nova pass was already used. Next free key unlocks in ${cdLabel} (24h cooldown).`,
           'info'
         );
       } else if (data.claimedNow) {
         showToast(
-          `Miko issued your free Poop💩 (beta) key (${data.durationMinutes >= 120 ? '2 hours' : '1 hour'}) and sent it to your chat!`,
+          `Miko issued your free Nova key (${data.durationMinutes >= 120 ? '2 hours' : '1 hour'}) and sent it to your chat!`,
           'success'
         );
       } else {
-        showToast(`Your Poop💩 (beta) key (${data.code}) is ready!`, 'success');
+        showToast(`Your Nova key (${data.code}) is ready!`, 'success');
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to request daily key.', 'error');
@@ -856,7 +864,7 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
                       {isEffectivelyUnlocked ? 'Switch Access Key' : 'Unlock Translation Engine'}
                     </h2>
                     <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
-                      Enter a timed access key or claim your free Poop💩 (beta) pass below.
+                      Enter a timed access key or claim your free Nova pass below.
                     </p>
                   </div>
                 </div>
@@ -877,7 +885,7 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
                   type="text"
                   value={codeInput}
                   onChange={(e) => setCodeInput(e.target.value.toUpperCase())}
-                  placeholder="Enter key (e.g. POOP-XXXX or ITR-XXXX)"
+                  placeholder="Enter key (e.g. NOVA-XXXX or ITR-XXXX)"
                   className="flex-1 px-4 py-2.5 rounded-xl bg-black/[0.045] dark:bg-[#2C2C2E] border border-black/[0.06] dark:border-white/[0.08] text-sm font-mono uppercase tracking-wider text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-[#21C063] min-h-[44px]"
                 />
                 <button
@@ -891,12 +899,12 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
               </div>
             </form>
 
-            {/* Daily Free Key via Miko · Poop💩 (beta) */}
-            <div className="p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3.5 bg-amber-500/[0.04] dark:bg-amber-500/[0.06]">
+            {/* Daily Free Key via Miko · Nova */}
+            <div className="p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3.5 bg-cyan-500/[0.04] dark:bg-cyan-500/[0.06]">
               <div className="space-y-1 min-w-0">
                 <div className="flex flex-wrap items-center gap-1.5 text-xs">
                   <span className="text-[14px] font-display font-semibold text-slate-900 dark:text-white">
-                    Poop💩 (beta)
+                    {dailyPoop?.tierLabel || 'Nova'}
                   </span>
                   {dailyPoop && (
                     <span className="text-slate-500 dark:text-zinc-400">
@@ -906,7 +914,7 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
                 </div>
                 <p className="text-xs text-slate-600 dark:text-zinc-300 leading-relaxed">
                   {dailyPoopAuthRequired
-                    ? 'Sign in to ask Miko for 1 free Poop💩 (beta) key every 24 hours.'
+                    ? 'Sign in to ask Miko for 1 free Nova key every 24 hours.'
                     : dailyPoop?.blockedByDeviceOrIp
                       ? `Already used on this device or network · Resets in ${formatCooldownLabel(dailyPoop.cooldownRemainingSeconds)}.`
                       : dailyPoop?.alreadyUsed || dailyPoop?.isExpired || (dailyPoop?.claimedToday && !dailyPoop.code)
@@ -920,7 +928,7 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
               {!dailyPoopAuthRequired && (
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
                   {dailyPoop?.blockedByDeviceOrIp || dailyPoop?.alreadyUsed || dailyPoop?.isExpired ? (
-                    <span className="text-xs font-mono font-semibold text-amber-700 dark:text-amber-300 inline-flex items-center gap-1.5 px-1">
+                    <span className="text-xs font-mono font-semibold text-cyan-700 dark:text-cyan-300 inline-flex items-center gap-1.5 px-1">
                       <Clock className="w-3.5 h-3.5" />
                       {formatCooldownLabel(dailyPoop?.cooldownRemainingSeconds)} cooldown
                     </span>
@@ -934,7 +942,7 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
                         onClick={() => void handleCopyDailyPoopCode(dailyPoop.code!)}
                         className="w-9 h-9 rounded-full ios-glass-btn flex items-center justify-center text-slate-700 dark:text-zinc-200"
                         title="Copy free key"
-                        aria-label="Copy free Poop key"
+                        aria-label="Copy free Nova key"
                       >
                         {copiedDailyPoop ? (
                           <Check className="w-4 h-4 text-[#21C063]" />
@@ -958,7 +966,7 @@ export function AITranslateStudio({ onScrollChange }: AITranslateStudioProps = {
                       type="button"
                       disabled={claimingDailyPoop}
                       onClick={() => void handleAskMikoDailyPoopKey()}
-                      className="px-4 py-2 rounded-full bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap min-h-[40px] active:scale-97 transition-all"
+                      className="px-4 py-2 rounded-full bg-cyan-600 hover:bg-cyan-700 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap min-h-[40px] active:scale-97 transition-all"
                     >
                       {claimingDailyPoop ? (
                         <Loader2 className="w-3.5 h-3.5 animate-spin" />

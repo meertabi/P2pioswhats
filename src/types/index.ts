@@ -259,6 +259,7 @@ export interface PlatformPublicStatus {
   maxSupportableFileBytes: number;
   supabaseConfigured: boolean;
   maintenanceBanner: string;
+  turnstileSiteKey?: string | null;
   appReleases?: {
     android: AppReleaseSummary | null;
     desktop: AppReleaseSummary | null;

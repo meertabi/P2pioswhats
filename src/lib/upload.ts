@@ -1,5 +1,11 @@
 import type { EncryptedMessage } from '../types/index.ts';
-import { ApiError, apiRequest, getAuthToken } from './api.ts';
+import {
+  ApiError,
+  apiRequest,
+  getAuthToken,
+  notifyRateLimited,
+  parseRetryAfterHeader,
+} from './api.ts';
 import {
   PLAINTEXT_CHUNK_SIZE,
   computeChunkedEncryptionPlan,
@@ -300,7 +306,18 @@ export class ResumableEncryptedUploader {
         if (this.paused || this.cancelled) {
           throw err;
         }
-        // Do not retry non-retryable 4xx policy errors except 409 out-of-order sync
+        // Handle 429 with Retry-After backoff; do not retry other 4xx policy errors
+        if (err instanceof ApiError && err.status === 429) {
+          if (attempt < backoffMs.length) {
+            const retryMs = Math.min(
+              60_000,
+              Math.max((err.retryAfterSec || 2) * 1000, backoffMs[attempt])
+            );
+            await new Promise((r) => window.setTimeout(r, retryMs));
+            continue;
+          }
+          throw err;
+        }
         if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
           throw err;
         }
@@ -356,14 +373,24 @@ export class ResumableEncryptedUploader {
             reject(new ApiError('Invalid server response for chunk upload.', xhr.status));
           }
         } else {
-          let errMsg = `Chunk upload failed (${xhr.status})`;
+          const retryAfterSec =
+            xhr.status === 429
+              ? parseRetryAfterHeader(xhr.getResponseHeader('Retry-After'))
+              : null;
+          let errMsg =
+            xhr.status === 429
+              ? 'Too many requests. Please wait a moment and try again.'
+              : `Chunk upload failed (${xhr.status})`;
           try {
             const parsed = JSON.parse(xhr.responseText) as { error?: string };
             if (parsed.error) errMsg = parsed.error;
           } catch {
             // Ignore
           }
-          reject(new ApiError(errMsg, xhr.status));
+          if (xhr.status === 429) {
+            notifyRateLimited(retryAfterSec, errMsg);
+          }
+          reject(new ApiError(errMsg, xhr.status, retryAfterSec));
         }
       };
 

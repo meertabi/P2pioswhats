@@ -743,6 +743,9 @@ function isExplicitPoopKeyRequest(text: string): boolean {
   const asksForKey = /\b(?:key|keys|code|codes|token|pass|unlock|redeem|chahiye|chaie|chahie|do|de|dedo|de\s+do|bhej|bhejo|mil|milegi|mily|give|get|need|want|send|claim|aaj)\b/i.test(
     lower
   );
+  if (/\bnova\b/i.test(lower) && (asksForKey || /translate|free|daily|pass|code|key/i.test(lower))) {
+    return true;
+  }
   if (/poop/i.test(lower) && (asksForKey || /beta|translate|free|daily|💩/i.test(lower))) {
     return true;
   }
@@ -773,28 +776,34 @@ function formatDailyPoopKeyLine(status: DailyPoopKeyStatus, userTextHint = ''): 
   const romanUrdu = /\b(?:tum|tu|aap|ap|mujhe|mujh|kya|kia|kesi|kaisi|key|chahiye|chaie|aaj|kal|nahi|karo|kero|batao|bhej|dedo|yaar)\b/i.test(
     userTextHint
   );
+  const askedPoop = /\bpoop\b|💩/i.test(userTextHint);
+  const poopSwitchNote = askedPoop
+    ? romanUrdu
+      ? ' (Poop ka free daily pass ab OFF hai — ab free users ko **Nova** pass milta hai!)'
+      : ' (Free Poop passes are now switched OFF — free users now get the **Nova** pass instead!)'
+    : '';
 
   if (status.blockedByDeviceOrIp) {
     return romanUrdu
-      ? `Is device ya network par ek free Poop💩 (beta) pass pehle hi use ho chuka hai 🥺 Har free pass ke baad 24 hours ka cooldown hota hai — nayi free key ke liye ${cdLabel} wait karo! ♡`
-      : `A free Poop💩 (beta) pass was already used on this device or network recently 🥺 Please wait ${cdLabel} for the 24-hour cooldown before requesting another free key! ♡`;
+      ? `Is device ya network par ek free Nova pass pehle hi use ho chuka hai 🥺 Har free pass ke baad 24 hours ka cooldown hota hai — nayi free key ke liye ${cdLabel} wait karo!${poopSwitchNote} ♡`
+      : `A free Nova pass was already used on this device or network recently 🥺 Please wait ${cdLabel} for the 24-hour cooldown before requesting another free key!${poopSwitchNote} ♡`;
   }
 
   if (status.alreadyUsed || status.isExpired || !status.code) {
     return romanUrdu
-      ? `Tumhari free Poop💩 (beta) key (${durationLabel} ${tierTag}) pehle hi activate/use ho chuki hai 🥺 Har free key use hone ke baad agle 24 hours tak nayi key nahi mil sakti (${cdLabel} baqi hain)! ♡`
-      : `Your free Poop💩 (beta) pass (${durationLabel} ${tierTag}) has already been used 🥺 After redeeming a free pass, there is a strict 24-hour cooldown (${cdLabel} remaining) before a new key can be issued! ♡`;
+      ? `Tumhari free Nova key (${durationLabel} ${tierTag}) pehle hi activate/use ho chuki hai 🥺 Har free key use hone ke baad agle 24 hours tak nayi key nahi mil sakti (${cdLabel} baqi hain)!${poopSwitchNote} ♡`
+      : `Your free Nova pass (${durationLabel} ${tierTag}) has already been used 🥺 After redeeming a free pass, there is a strict 24-hour cooldown (${cdLabel} remaining) before a new key can be issued!${poopSwitchNote} ♡`;
   }
 
   if (status.alreadyClaimed) {
     return romanUrdu
-      ? `Tumhari unused Poop💩 (beta) key abhi active hai (${durationLabel} · ${tierTag}): \`${status.code}\` 🥳 Use karne ke baad 24 hours ka cooldown lag jayega — Translate tab me paste karke unlock kar lo! ♡`
-      : `Here is your still-unused Poop💩 (beta) key (${durationLabel} · ${tierTag}): \`${status.code}\` 🥳 Once activated, the next free key will unlock after 24 hours — paste it in the Translate tab! ♡`;
+      ? `Tumhari unused Nova key abhi active hai (${durationLabel} · ${tierTag}): \`${status.code}\` 🥳${poopSwitchNote} Use karne ke baad 24 hours ka cooldown lag jayega — Translate tab me paste karke unlock kar lo! ♡`
+      : `Here is your still-unused Nova key (${durationLabel} · ${tierTag}): \`${status.code}\` 🥳${poopSwitchNote} Once activated, the next free key will unlock after 24 hours — paste it in the Translate tab! ♡`;
   }
 
   return romanUrdu
-    ? `Yeh lo jaan! Tumhari free Poop💩 (beta) translation key (${durationLabel} free · ${tierTag}): \`${status.code}\` ✨💩 Translate tab me jaakar unlock kar lo. Use karne ke 24 hours baad agla free pass milega ♡`
-    : `Here you go! Your free Poop💩 (beta) translation key (${durationLabel} free · ${tierTag}): \`${status.code}\` ✨💩 Paste it in the Translate tab to unlock; after using it, your next free pass unlocks in 24 hours ♡`;
+    ? `Yeh lo jaan! Tumhari free Nova translation key (${durationLabel} free · ${tierTag}): \`${status.code}\` ✨${poopSwitchNote} Translate tab me jaakar unlock kar lo. Use karne ke 24 hours baad agla free pass milega ♡`
+    : `Here you go! Your free Nova translation key (${durationLabel} free · ${tierTag}): \`${status.code}\` ✨${poopSwitchNote} Paste it in the Translate tab to unlock; after using it, your next free pass unlocks in 24 hours ♡`;
 }
 
 async function emitCompanionTextMessage(params: {
@@ -912,7 +921,7 @@ export async function deliverDailyPoopKeyMessageToUser(
     userId,
     replyText: text,
     emotion: blockedOrUsed ? 'sad' : 'excited',
-    bubbleLine: blockedOrUsed ? '24h cooldown active 🥺' : 'Poop💩 key ready! ✨',
+    bubbleLine: blockedOrUsed ? '24h cooldown active 🥺' : 'Nova key ready! ✨',
   });
 }
 
@@ -1053,12 +1062,12 @@ export async function handleCompanionChatReply(params: {
       buildPersonaSystemInstruction(userName, timeOfDay),
       ...(memory.promptBlock ? ['', memory.promptBlock] : []),
       '',
-      'DAILY "Poop💩 (beta)" TRANSLATION KEY DUTY:',
-      '- You personally manage free "Poop💩 (beta)" EPUB translation passes (Basic users get 1 hour; Premium users get 2 hours; strictly 1 free pass per 24-hour rolling cooldown per user/device/network).',
+      'DAILY "Nova" TRANSLATION KEY DUTY:',
+      '- You personally manage free "Nova" EPUB translation passes (Basic users get 1 hour; Premium users get 2 hours; strictly 1 free pass per 24-hour rolling cooldown per user/device/network). Poop💩 (beta) free daily passes have been turned OFF and replaced with Nova.',
       `- Current key & cooldown status for ${userName}: ${quotaSummaryLine}`,
-      '- If eligible AND they ask for a translation / Poop💩 (beta) key, set "issueDailyPoopKey": true in your JSON and tell them warmly you are issuing their key (do NOT invent a fake key string; the system injects the real key).',
+      '- If eligible AND they ask for a translation / Nova / daily free key (even if they ask for Poop out of habit), set "issueDailyPoopKey": true in your JSON and tell them warmly you are issuing their Nova key (do NOT invent a fake key string; the system injects the real key).',
       '- If BLOCKED, ALREADY USED, or in 24h cooldown (check both status above and LONG-TERM MEMORY), NEVER hand out or invent any key/code and ALWAYS set "issueDailyPoopKey": false.',
-      '- CRITICAL MASKING RULE: Call the engine ONLY "Poop💩 (beta)". NEVER mention Kira, stealth-tinsel-alpha, Groq, GBrain, API, or internal model names.',
+      '- CRITICAL MASKING RULE: Call the free engine ONLY "Nova" (and only mention "Poop💩 (beta)" if explaining that its free daily pass is now switched to Nova). NEVER mention SubQ, subq.ai, Kira, stealth-tinsel-alpha, Groq, GBrain, API, or internal model names.',
       '',
       'Respond ONLY with a valid JSON object matching this exact schema:',
       '{',
@@ -1161,7 +1170,7 @@ export async function handleCompanionChatReply(params: {
       parsedReply = {
         reply: formatDailyPoopKeyLine(issued, userText),
         emotion: blockedOrUsed ? 'sad' : 'excited',
-        bubbleLine: blockedOrUsed ? '24h cooldown active 🥺' : 'Poop💩 key ready! ✨',
+        bubbleLine: blockedOrUsed ? '24h cooldown active 🥺' : 'Nova key ready! ✨',
         issueDailyPoopKey: false,
       };
     }
@@ -1178,14 +1187,14 @@ export async function handleCompanionChatReply(params: {
     let emotion = parsedReply.emotion;
     let bubbleLine = parsedReply.bubbleLine;
 
-    const llmMentionedCode = /\b(?:POOP|ITR)-[A-Z0-9]{4}-[A-Z0-9]{4}\b/i.test(replyText);
+    const llmMentionedCode = /\b(?:NOVA|POOP|ITR)-[A-Z0-9]{4}-[A-Z0-9]{4}\b/i.test(replyText);
     if (explicitKeyRequest || parsedReply.issueDailyPoopKey || llmMentionedCode) {
       const issued = claimOrGetDailyPoopKey(userId, clientCtx);
       const blockedOrUsed =
         issued.blockedByDeviceOrIp || issued.alreadyUsed || issued.isExpired || !issued.code;
       // Strip any hallucinated or stale codes from LLM reply
       const cleanedLlm = replyText
-        .replace(/\b(?:POOP|ITR)-[A-Z0-9]{4}-[A-Z0-9]{4}\b/gi, '')
+        .replace(/\b(?:NOVA|POOP|ITR)-[A-Z0-9]{4}-[A-Z0-9]{4}\b/gi, '')
         .replace(/\s{2,}/g, ' ')
         .trim();
       const keyBlock = formatDailyPoopKeyLine(issued, userText);
@@ -1197,14 +1206,14 @@ export async function handleCompanionChatReply(params: {
       }
       emotion = blockedOrUsed ? 'sad' : 'excited';
       if (!bubbleLine) {
-        bubbleLine = blockedOrUsed ? '24h cooldown active 🥺' : 'Poop💩 key ready! ✨';
+        bubbleLine = blockedOrUsed ? '24h cooldown active 🥺' : 'Nova key ready! ✨';
       }
     }
 
     // Never allow internal model/provider strings to leak from Miko
     replyText = replyText
-      .replace(/stealth-tinsel-alpha/gi, 'Poop💩 (beta)')
-      .replace(/\bKira\b/gi, 'Poop💩 (beta)');
+      .replace(/stealth-tinsel-alpha|subq\.ai|subq-savant[\w.-]*|\bsubq\b/gi, 'Nova')
+      .replace(/\bKira\b/gi, 'Nova');
 
     if (typingPulse) {
       clearInterval(typingPulse);

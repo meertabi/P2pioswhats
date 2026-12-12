@@ -1,10 +1,31 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Check, Eye, EyeOff, Lock, ShieldCheck, X } from 'lucide-react';
 import { Navbar } from '../components/Navbar.tsx';
 import { Footer } from '../components/Footer.tsx';
 import { useAuth } from '../context/AuthContext.tsx';
 import { useToast } from '../context/ToastContext.tsx';
 import { evaluatePasswordStrength, validateUsernameInput } from '../lib/validation.ts';
+
+interface TurnstileApi {
+  render: (
+    container: HTMLElement,
+    options: {
+      sitekey: string;
+      callback: (token: string) => void;
+      'expired-callback'?: () => void;
+      'error-callback'?: () => void;
+      theme?: 'auto' | 'light' | 'dark';
+    }
+  ) => string;
+  reset: (widgetId?: string) => void;
+  remove: (widgetId?: string) => void;
+}
+
+declare global {
+  interface Window {
+    turnstile?: TurnstileApi;
+  }
+}
 
 interface RegisterPageProps {
   onNavigate: (
@@ -31,6 +52,69 @@ export function RegisterPage({
   const [showPassword, setShowPassword] = useState(false);
   const [showConfirm, setShowConfirm] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [turnstileToken, setTurnstileToken] = useState('');
+
+  const turnstileSiteKey = platformStatus?.turnstileSiteKey?.trim() || '';
+  const turnstileContainerRef = useRef<HTMLDivElement | null>(null);
+  const turnstileWidgetIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!turnstileSiteKey) {
+      setTurnstileToken('');
+      return;
+    }
+
+    let cancelled = false;
+    const mountWidget = () => {
+      if (cancelled || !turnstileContainerRef.current || !window.turnstile) return;
+      if (turnstileWidgetIdRef.current !== null) {
+        try {
+          window.turnstile.remove(turnstileWidgetIdRef.current);
+        } catch {
+          // ignore
+        }
+        turnstileWidgetIdRef.current = null;
+      }
+      turnstileWidgetIdRef.current = window.turnstile.render(turnstileContainerRef.current, {
+        sitekey: turnstileSiteKey,
+        theme: 'auto',
+        callback: (token: string) => setTurnstileToken(token),
+        'expired-callback': () => setTurnstileToken(''),
+        'error-callback': () => setTurnstileToken(''),
+      });
+    };
+
+    if (window.turnstile) {
+      mountWidget();
+    } else {
+      const existingScript = document.querySelector<HTMLScriptElement>(
+        'script[data-p2p-turnstile="1"]'
+      );
+      if (existingScript) {
+        existingScript.addEventListener('load', mountWidget);
+      } else {
+        const script = document.createElement('script');
+        script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+        script.async = true;
+        script.defer = true;
+        script.dataset.p2pTurnstile = '1';
+        script.addEventListener('load', mountWidget);
+        document.head.appendChild(script);
+      }
+    }
+
+    return () => {
+      cancelled = true;
+      if (turnstileWidgetIdRef.current !== null && window.turnstile) {
+        try {
+          window.turnstile.remove(turnstileWidgetIdRef.current);
+        } catch {
+          // ignore
+        }
+        turnstileWidgetIdRef.current = null;
+      }
+    };
+  }, [turnstileSiteKey]);
 
   const usernameError = username ? validateUsernameInput(username) : null;
   const pwdCheck = evaluatePasswordStrength(password);
@@ -63,6 +147,10 @@ export function RegisterPage({
       setError('Password and Confirm Password must match.');
       return;
     }
+    if (turnstileSiteKey && !turnstileToken) {
+      setError('Please complete the verification check.');
+      return;
+    }
 
     try {
       await registerAccount({
@@ -71,6 +159,7 @@ export function RegisterPage({
         password,
         confirmPassword,
         contactEmail: contactEmail.trim() || undefined,
+        ...(turnstileSiteKey ? { turnstileToken } : {}),
       });
       showToast('Account created and E2EE device keys initialized.', 'success');
       onNavigate(redirectAfter, { replace: true, resetStack: true });
@@ -78,6 +167,14 @@ export function RegisterPage({
       const msg = err instanceof Error ? err.message : 'Unable to register account.';
       setError(msg);
       showToast(msg, 'error');
+      if (turnstileSiteKey && window.turnstile && turnstileWidgetIdRef.current !== null) {
+        try {
+          window.turnstile.reset(turnstileWidgetIdRef.current);
+        } catch {
+          // ignore
+        }
+        setTurnstileToken('');
+      }
     }
   };
 
@@ -241,6 +338,10 @@ export function RegisterPage({
                 bypass so accounts remain protected.
               </span>
             </div>
+
+            {turnstileSiteKey && (
+              <div ref={turnstileContainerRef} className="min-h-[65px] flex justify-center" />
+            )}
 
             <button
               type="submit"

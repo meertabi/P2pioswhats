@@ -4,15 +4,15 @@ import { platformSettings } from '../src/db/schema.ts';
 import { persistPlatformSettingKeyToCloudBg } from './cloudSync.ts';
 import { type SupportedLanguage } from './epub.ts';
 
-export type ConfigurableEngine = 'pro' | 'lite_pro' | 'spitze' | 'bunny' | 'poop';
+export type ConfigurableEngine = 'pro' | 'lite_pro' | 'spitze' | 'bunny' | 'poop' | 'nova';
 
 export interface EngineConfig {
   model: string;                 // '' = built-in default / automatic
   fallbackModels: string[];      // spitze & bunny only; [] = built-in priority list
   allowAutoDiscovery: boolean;   // spitze & bunny: also try other models found via /models (default true)
   temperature: number | null;    // null = built-in default (never sent for Gemini)
-  reasoningEffort: 'low' | 'medium' | 'high' | null; // poop only; null = env or 'medium'
-  concurrency: number | null;    // poop only, 1..8; null = env or 8
+  reasoningEffort: 'low' | 'medium' | 'high' | null; // poop & nova; null = env or 'medium'
+  concurrency: number | null;    // poop & nova, 1..8; null = env or 8
   translationPrompt: string;     // '' = built-in default prompt
   glossaryPrompt: string;        // '' = built-in default Pass-1 prompt
   updatedAt: string | null;
@@ -99,7 +99,7 @@ export function getDefaultConfig(tier: ConfigurableEngine): EngineConfig {
 }
 
 export function getDefaultTranslationPrompt(tier: ConfigurableEngine | string): string {
-  if (tier === 'poop' || tier.startsWith('custom_')) {
+  if (tier === 'poop' || tier === 'nova' || tier.startsWith('custom_')) {
     return [
       'You are an expert literary translator translating from {{sourceLanguage}} into {{targetLanguage}}.',
       'Write like a professional published translation: natural, fluent, emotionally faithful, as if the',
@@ -137,7 +137,7 @@ export function getDefaultTranslationPrompt(tier: ConfigurableEngine | string): 
 }
 
 export function getDefaultGlossaryPrompt(tier: ConfigurableEngine | string): string {
-  if (tier === 'poop' || tier.startsWith('custom_')) {
+  if (tier === 'poop' || tier === 'nova' || tier.startsWith('custom_')) {
     return 'You extract a consistent literary glossary and character list for translating into {{targetLanguage}}. Output ONLY valid JSON.';
   }
 
@@ -149,7 +149,7 @@ export function getDefaultGlossaryPrompt(tier: ConfigurableEngine | string): str
 }
 
 export function getLockedFormatPreview(tier: ConfigurableEngine | string): string {
-  if (tier === 'poop' || tier.startsWith('custom_')) {
+  if (tier === 'poop' || tier === 'nova' || tier.startsWith('custom_')) {
     return [
       '8. Output ONLY the requested JSON object: {"t":[{"id":"...","text":"..."}]}.',
       '',
@@ -204,13 +204,13 @@ export function buildEngineSystemPrompt(
     customPromptOverride?: string;
   }
 ): string {
-  const isJson = tier === 'poop' || tier.startsWith('custom_');
+  const isJson = tier === 'poop' || tier === 'nova' || tier.startsWith('custom_');
 
   if (isJson) {
     const rawTemplate =
       params.customPromptOverride !== undefined && params.customPromptOverride !== null
         ? params.customPromptOverride
-        : (tier === 'poop' ? getEngineConfig('poop').translationPrompt : '') || getDefaultTranslationPrompt(tier);
+        : ((tier === 'poop' || tier === 'nova') ? getEngineConfig(tier).translationPrompt : '') || getDefaultTranslationPrompt(tier);
 
     const filledPrompt = fillPromptPlaceholders(rawTemplate, {
       sourceLanguage: params.sourceLanguage,
@@ -323,7 +323,7 @@ export function validateEngineConfigPartial(tier: string, partial: Partial<Engin
   if (tier === 'lite_max') {
     throw new Error('DeepL has no model or prompt settings.');
   }
-  const validTiers = new Set<string>(['pro', 'lite_pro', 'spitze', 'bunny', 'poop']);
+  const validTiers = new Set<string>(['pro', 'lite_pro', 'spitze', 'bunny', 'poop', 'nova']);
   if (!validTiers.has(tier)) {
     throw new Error(`Unsupported configurable engine tier: ${tier}`);
   }

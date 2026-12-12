@@ -35,15 +35,23 @@ import {
   decryptApiKey,
   maskApiKey,
   scrubSecretsFromString,
+  validateAndNormalizeEngineUrl,
+  discoverModelsForProvider,
+  clearCustomEngineKeyCooldowns,
 } from './customEngines.ts';
-import { callCustomEngineOnce } from './customEngineClient.ts';
+import { callCustomEngineOnce, clearEngineTransientCaches } from './customEngineClient.ts';
 import {
   type SupportedLanguage,
   SUPPORTED_LANGUAGES,
   sanitizeTranslatedInlineHtml,
 } from './epub.ts';
 import { GoogleGenAI } from '@google/genai';
-import { getFirstKiraApiKey, getAllKiraApiKeys } from './kiraKeyPool.ts';
+import {
+  getFirstKiraApiKey,
+  getAllKiraApiKeys,
+  getFirstNovaApiKey,
+  getAllNovaApiKeys,
+} from './kiraKeyPool.ts';
 
 // In-memory rate limiting and active test tracking for admin test endpoints
 const activeTestAdmins = new Set<string>();
@@ -92,6 +100,12 @@ export function createEnginesRouter(deps: {
   resolveKiraEndpointUrl: () => string;
   getKiraCredentials: () => { apiKey: string; endpointUrl: string };
   callKiraStreamingOnce: (p: { systemPrompt: string; userPrompt: string; controller: { paused: boolean; cancelled: boolean }; draftOverride?: Partial<EngineConfig> }) => Promise<string>;
+  getNovaModelId: () => string;
+  getNovaReasoningEffort: () => string;
+  getNovaConcurrency: () => number;
+  resolveNovaEndpointUrl: () => string;
+  getNovaCredentials: () => { apiKey: string; endpointUrl: string };
+  callNovaStreamingOnce: (p: { systemPrompt: string; userPrompt: string; controller: { paused: boolean; cancelled: boolean }; draftOverride?: Partial<EngineConfig> }) => Promise<string>;
   validateAndParseKiraBatch: (raw: string, items: { id: string; sourceText: string }[], tgt: SupportedLanguage, src?: string) => { ok: boolean; translations: Map<string, string>; invalidReasons: Map<string, string>; reason: string };
   buildKiraUserPrompt: (p: { targetLanguage: SupportedLanguage; continuity: { source: string; translated: string }[]; items: { id: string; text: string }[] }) => string;
   callGemini: (p: { tier: 'pro' | 'lite_pro'; systemInstruction: string; prompt: string; controller: { paused: boolean; cancelled: boolean }; draftOverride?: Partial<EngineConfig> }) => Promise<string>;
@@ -106,7 +120,8 @@ export function createEnginesRouter(deps: {
     { tier: 'lite_pro', publicName: 'Lite Pro', adminLabel: 'Lite Pro (Gemini Flash-Lite)' },
     { tier: 'spitze', publicName: 'Spitze', adminLabel: 'Spitze (Groq 2nd Key)' },
     { tier: 'bunny', publicName: 'Bunny', adminLabel: 'Bunny (A2Agent DeepSeek)' },
-    { tier: 'poop', publicName: 'Poop💩 (beta)', adminLabel: 'Poop💩 (beta) (Kira)' },
+    { tier: 'nova', publicName: 'Nova', adminLabel: 'Nova (SubQ AI · Free Daily Active)' },
+    { tier: 'poop', publicName: 'Poop💩 (beta)', adminLabel: 'Poop💩 (beta) (Kira · Free OFF)' },
     { tier: 'lite_max', publicName: 'Lite Max', adminLabel: 'Lite Max (DeepL API)' },
   ];
 
@@ -162,6 +177,9 @@ export function createEnginesRouter(deps: {
           (process.env.KIRA_API_URL?.trim() || process.env.KIRA_BASE_URL?.trim())
       );
       defaultModel = deps.getKiraModelId();
+    } else if (tier === 'nova') {
+      keyConfigured = Boolean(getFirstNovaApiKey());
+      defaultModel = deps.getNovaModelId();
     }
 
     return {
@@ -173,9 +191,21 @@ export function createEnginesRouter(deps: {
       config: cfg,
       effective: {
         model: cfg.model || defaultModel,
-        temperature: cfg.temperature ?? (tier === 'poop' ? 0.3 : tier === 'pro' || tier === 'lite_pro' ? null : 0.35),
-        reasoningEffort: tier === 'poop' ? deps.getKiraReasoningEffort() : null,
-        concurrency: tier === 'poop' ? deps.getKiraConcurrency() : null,
+        temperature:
+          cfg.temperature ??
+          (tier === 'poop' || tier === 'nova' ? 0.3 : tier === 'pro' || tier === 'lite_pro' ? null : 0.35),
+        reasoningEffort:
+          tier === 'poop'
+            ? deps.getKiraReasoningEffort()
+            : tier === 'nova'
+              ? deps.getNovaReasoningEffort()
+              : null,
+        concurrency:
+          tier === 'poop'
+            ? deps.getKiraConcurrency()
+            : tier === 'nova'
+              ? deps.getNovaConcurrency()
+              : null,
         fallbackModels: cfg.fallbackModels,
         allowAutoDiscovery: cfg.allowAutoDiscovery,
       },
@@ -206,7 +236,7 @@ export function createEnginesRouter(deps: {
       res.status(400).json({ error: 'DeepL has no model or prompt settings.' });
       return;
     }
-    const valid = ['pro', 'lite_pro', 'spitze', 'bunny', 'poop'];
+    const valid = ['pro', 'lite_pro', 'spitze', 'bunny', 'poop', 'nova'];
     if (!valid.includes(tier)) {
       res.status(400).json({ error: 'Unknown translation engine tier.' });
       return;
@@ -230,8 +260,9 @@ export function createEnginesRouter(deps: {
         const timeoutAbort = new AbortController();
         const timer = setTimeout(() => timeoutAbort.abort(), 20_000);
 
-        if (tier === 'poop') {
-          const { apiKey, endpointUrl } = deps.getKiraCredentials();
+        if (tier === 'poop' || tier === 'nova') {
+          const { apiKey, endpointUrl } =
+            tier === 'nova' ? deps.getNovaCredentials() : deps.getKiraCredentials();
           const checkRes = await fetch(endpointUrl, {
             method: 'POST',
             headers: {
@@ -324,6 +355,14 @@ export function createEnginesRouter(deps: {
           'INSERT INTO platform_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
         ).run('app_secret_KIRA_MODEL', nextKiraModel, nowIso);
         persistPlatformSettingKeyToCloudBg('app_secret_KIRA_MODEL');
+      } else if (tier === 'nova' && body.model !== undefined) {
+        const nextNovaModel = body.model.trim();
+        process.env.NOVA_MODEL = nextNovaModel;
+        const nowIso = new Date().toISOString();
+        db.prepare(
+          'INSERT INTO platform_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+        ).run('app_secret_NOVA_MODEL', nextNovaModel, nowIso);
+        persistPlatformSettingKeyToCloudBg('app_secret_NOVA_MODEL');
       }
       res.json({ ok: true, engine: getEngineObject(tier) });
     } catch (saveErr) {
@@ -346,6 +385,13 @@ export function createEnginesRouter(deps: {
         'INSERT INTO platform_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
       ).run('app_secret_KIRA_MODEL', '', nowIso);
       persistPlatformSettingKeyToCloudBg('app_secret_KIRA_MODEL');
+    } else if (tier === 'nova') {
+      process.env.NOVA_MODEL = '';
+      const nowIso = new Date().toISOString();
+      db.prepare(
+        'INSERT INTO platform_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+      ).run('app_secret_NOVA_MODEL', '', nowIso);
+      persistPlatformSettingKeyToCloudBg('app_secret_NOVA_MODEL');
     }
     res.json({ ok: true, engine: getEngineObject(tier) });
   });
@@ -422,8 +468,9 @@ export function createEnginesRouter(deps: {
         return;
       }
 
-      if (tier === 'poop') {
-        const { apiKey, endpointUrl } = deps.getKiraCredentials();
+      if (tier === 'poop' || tier === 'nova') {
+        const { apiKey, endpointUrl } =
+          tier === 'nova' ? deps.getNovaCredentials() : deps.getKiraCredentials();
         const modelsUrl = endpointUrl.replace(/\/chat\/completions|\/completions/g, '/models');
         const r = await fetch(modelsUrl, {
           headers: {
@@ -431,7 +478,11 @@ export function createEnginesRouter(deps: {
             'User-Agent': 'aistudio-build',
           },
         });
-        if (!r.ok) throw new Error(`Kira endpoint returned HTTP ${r.status}`);
+        if (!r.ok) {
+          throw new Error(
+            `${tier === 'nova' ? 'Nova' : 'Kira'} endpoint returned HTTP ${r.status}`
+          );
+        }
         const raw = (await r.json()) as
           | { data?: Array<{ id?: string } | string>; models?: Array<{ id?: string; name?: string } | string> }
           | Array<{ id?: string } | string>;
@@ -459,7 +510,10 @@ export function createEnginesRouter(deps: {
         );
         res.json({
           models,
-          note: 'This list shows all Kira models; your key may only allow some of them. Use Test to confirm.',
+          note:
+            tier === 'nova'
+              ? 'This list shows models reported by the Nova (SubQ AI) key. Use Test to confirm access.'
+              : 'This list shows all Kira models; your key may only allow some of them. Use Test to confirm.',
         });
         return;
       }
@@ -524,9 +578,9 @@ export function createEnginesRouter(deps: {
     const startMs = Date.now();
 
     try {
-      if (tier === 'poop') {
+      if (tier === 'poop' || tier === 'nova') {
         const draft = body.draft || {};
-        const systemPromptPreview = buildEngineSystemPrompt('poop', {
+        const systemPromptPreview = buildEngineSystemPrompt(tier, {
           sourceLanguage,
           targetLanguage,
           glossaryText: body.glossary || '',
@@ -540,12 +594,20 @@ export function createEnginesRouter(deps: {
           items: testItems,
         });
 
-        const raw = await deps.callKiraStreamingOnce({
-          systemPrompt: systemPromptPreview,
-          userPrompt,
-          controller: { paused: false, cancelled: false },
-          draftOverride: draft,
-        });
+        const raw =
+          tier === 'nova'
+            ? await deps.callNovaStreamingOnce({
+                systemPrompt: systemPromptPreview,
+                userPrompt,
+                controller: { paused: false, cancelled: false },
+                draftOverride: draft,
+              })
+            : await deps.callKiraStreamingOnce({
+                systemPrompt: systemPromptPreview,
+                userPrompt,
+                controller: { paused: false, cancelled: false },
+                draftOverride: draft,
+              });
 
         const check = deps.validateAndParseKiraBatch(
           raw,
@@ -566,7 +628,7 @@ export function createEnginesRouter(deps: {
 
         res.json({
           ok: check.ok,
-          model: draft.model || deps.getKiraModelId(),
+          model: draft.model || (tier === 'nova' ? deps.getNovaModelId() : deps.getKiraModelId()),
           latencyMs,
           outputs,
           validationErrors,
@@ -639,6 +701,7 @@ export function createEnginesRouter(deps: {
           process.env.GROQ_TRANSLATE_API_KEY || '',
           process.env.A2AGENT_API_KEY || '',
           ...getAllKiraApiKeys(),
+          ...getAllNovaApiKeys(),
         ]),
         outputs: [],
         validationErrors: [msg],
@@ -707,6 +770,49 @@ export function createCustomEnginesRouter(deps: {
     res.json({ presets: ENGINE_PRESETS });
   });
 
+  // POST /models — stateless model discovery using Base URL + API key (or stored engineId key)
+  router.post('/models', async (req, res) => {
+    const body = (req.body || {}) as {
+      provider?: 'openai_compatible' | 'anthropic' | 'gemini';
+      baseUrl?: string;
+      apiKey?: string;
+      engineId?: string;
+      extraHeaders?: Record<string, string>;
+    };
+
+    try {
+      const existing = body.engineId ? getCustomEngine(body.engineId) : null;
+      const provider = body.provider || existing?.provider || 'openai_compatible';
+      const baseUrl = (body.baseUrl || existing?.baseUrl || '').trim();
+      if (!baseUrl) {
+        res.status(400).json({ error: 'Base URL is required to load models.' });
+        return;
+      }
+
+      let apiKey = (body.apiKey || '').trim();
+      if (!apiKey && existing) {
+        const storedKey = existing.keys.find((k) => k.enabled) || existing.keys[0];
+        if (storedKey) {
+          apiKey = decryptApiKey(storedKey.encrypted);
+        }
+      }
+      if (!apiKey) {
+        res.status(400).json({ error: 'Enter at least one API key first to load models.' });
+        return;
+      }
+
+      const models = await discoverModelsForProvider({
+        provider,
+        baseUrl,
+        apiKey,
+        extraHeaders: body.extraHeaders || existing?.extraHeaders,
+      });
+      res.json({ models });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
   // POST /
   router.post('/', async (req, res) => {
     try {
@@ -731,14 +837,18 @@ export function createCustomEnginesRouter(deps: {
 
       // Quick access check if model or base URL changed and not force
       if ((body.model || body.baseUrl) && !body.force) {
-        const candidateModel = body.model ? body.model.trim() : current.model;
-        const candidateUrl = body.baseUrl ? body.baseUrl.trim() : current.baseUrl;
+        const candidateModel = (body.model !== undefined ? body.model : current.model).trim();
+        const effectiveProvider = body.provider || current.provider;
+        const candidateUrl = body.baseUrl
+          ? await validateAndNormalizeEngineUrl(body.baseUrl, effectiveProvider)
+          : current.baseUrl;
         const enabledKey = current.keys.find((k) => k.enabled);
 
-        if (enabledKey) {
+        if (enabledKey && candidateModel && candidateModel !== 'default-model') {
           const plainKey = decryptApiKey(enabledKey.encrypted);
           const checkEngine: CustomEngine = {
             ...current,
+            provider: effectiveProvider,
             model: candidateModel,
             baseUrl: candidateUrl,
           };
@@ -762,6 +872,8 @@ export function createCustomEnginesRouter(deps: {
       }
 
       const updated = await updateCustomEngine(id, body, 'admin');
+      clearEngineTransientCaches(id);
+      clearCustomEngineKeyCooldowns(id);
       res.json({ ok: true, engine: updated });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
@@ -771,7 +883,12 @@ export function createCustomEnginesRouter(deps: {
   // POST /:id/keys
   router.post('/:id/keys', async (req, res) => {
     const id = req.params.id;
-    const { label, value, force } = (req.body || {}) as { label?: string; value?: string; force?: boolean };
+    const { label, value, force, model } = (req.body || {}) as {
+      label?: string;
+      value?: string;
+      force?: boolean;
+      model?: string;
+    };
     if (!value?.trim()) {
       res.status(400).json({ error: 'API key value is required.' });
       return;
@@ -783,10 +900,12 @@ export function createCustomEnginesRouter(deps: {
       return;
     }
 
-    if (!force) {
+    const effectiveModel = (model ?? current.model ?? '').trim();
+    if (!force && effectiveModel && effectiveModel !== 'default-model') {
       try {
         await callCustomEngineOnce({
-          engine: current,
+          engine: { ...current, model: effectiveModel },
+          modelOverride: effectiveModel,
           systemPrompt: 'Reply with OK',
           userPrompt: 'Reply with OK',
           keyOverride: value.trim(),
@@ -803,6 +922,7 @@ export function createCustomEnginesRouter(deps: {
 
     try {
       const updated = addCustomEngineKey(id, label || '', value.trim(), 'admin');
+      clearEngineTransientCaches(id);
       res.status(201).json({ ok: true, engine: updated });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
@@ -856,20 +976,88 @@ export function createCustomEnginesRouter(deps: {
       return;
     }
 
+    const body = (req.body || {}) as {
+      modelOverride?: string;
+      baseUrlOverride?: string;
+      providerOverride?: 'openai_compatible' | 'anthropic' | 'gemini';
+    };
+
+    const effectiveProvider = body.providerOverride || engine.provider;
+    let effectiveBaseUrl = engine.baseUrl;
+    if (body.baseUrlOverride?.trim()) {
+      try {
+        effectiveBaseUrl = await validateAndNormalizeEngineUrl(body.baseUrlOverride, effectiveProvider);
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid Base URL.' });
+        return;
+      }
+    }
+
+    clearEngineTransientCaches(id);
+
     const results: Array<{ id: string; label: string; ok: boolean; error?: string; latencyMs: number }> = [];
     let models: string[] = [];
 
-    // Test enabled keys
-    for (const key of engine.keys.filter((k) => k.enabled)) {
+    // 1. Discover models first so even engines without a model selected yet can pick a valid model
+    const enabledKeys = engine.keys.filter((k) => k.enabled);
+    const discoveryKey = enabledKeys[0] || engine.keys[0];
+    if (discoveryKey) {
+      try {
+        const plain = decryptApiKey(discoveryKey.encrypted);
+        models = await discoverModelsForProvider({
+          provider: effectiveProvider,
+          baseUrl: effectiveBaseUrl,
+          apiKey: plain,
+          extraHeaders: engine.extraHeaders,
+        });
+      } catch {
+        // model list discovery is optional; key completion tests still run if model is provided
+      }
+    }
+
+    const candidateModel =
+      (body.modelOverride || '').trim() ||
+      (engine.model && engine.model !== 'default-model' ? engine.model.trim() : '') ||
+      models[0] ||
+      '';
+
+    if (!candidateModel) {
+      for (const key of enabledKeys) {
+        results.push({
+          id: key.id,
+          label: key.label,
+          ok: models.length > 0,
+          error:
+            models.length > 0
+              ? undefined
+              : 'Enter or select a Model ID to verify chat completion.',
+          latencyMs: 0,
+        });
+      }
+      res.json({ keys: results, models, suggestedModel: models[0] || '' });
+      return;
+    }
+
+    const testEngine: CustomEngine = {
+      ...engine,
+      provider: effectiveProvider,
+      baseUrl: effectiveBaseUrl,
+      model: candidateModel,
+    };
+
+    // 2. Test enabled keys against the real candidateModel
+    for (const key of enabledKeys) {
       const start = Date.now();
       try {
         const plain = decryptApiKey(key.encrypted);
         await callCustomEngineOnce({
-          engine,
+          engine: testEngine,
+          modelOverride: candidateModel,
           systemPrompt: 'Reply with OK',
           userPrompt: 'Reply with OK',
           keyOverride: plain,
         });
+        clearCustomEngineKeyCooldowns(id, key.id);
         results.push({
           id: key.id,
           label: key.label,
@@ -887,27 +1075,7 @@ export function createCustomEnginesRouter(deps: {
       }
     }
 
-    // Try to fetch models list
-    try {
-      const firstEnabledKey = engine.keys.find((k) => k.enabled);
-      if (firstEnabledKey) {
-        const plain = decryptApiKey(firstEnabledKey.encrypted);
-        if (engine.provider === 'openai_compatible') {
-          const modelsUrl = engine.baseUrl.replace(/\/chat\/completions|\/completions/g, '/models');
-          const resp = await fetch(modelsUrl, {
-            headers: { Authorization: `Bearer ${plain}` },
-          });
-          if (resp.ok) {
-            const data = (await resp.json()) as { data?: Array<{ id?: string }> };
-            models = (data.data || []).map((m) => m.id || '').filter(Boolean);
-          }
-        }
-      }
-    } catch {
-      // ignore model discovery errors
-    }
-
-    res.json({ keys: results, models });
+    res.json({ keys: results, models, suggestedModel: models[0] || '' });
   });
 
   // POST /:id/test

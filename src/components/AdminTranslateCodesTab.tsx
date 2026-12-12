@@ -37,6 +37,7 @@ interface EngineStatus {
   groqTranslateConfigured?: boolean;
   a2agentConfigured?: boolean;
   kiraConfigured?: boolean;
+  novaConfigured?: boolean;
   b2Configured?: boolean;
   engineModels?: {
     pro?: string;
@@ -44,6 +45,7 @@ interface EngineStatus {
     spitze?: string;
     bunny?: string;
     poop?: string;
+    nova?: string;
   };
 }
 
@@ -92,7 +94,12 @@ function getBuiltInTierOptions(engineModels?: EngineStatus['engineModels']): Tie
     {
       id: 'poop',
       publicName: 'Poop💩 (beta)',
-      aiNote: engineModels?.poop ? `(Kira ${engineModels.poop})` : '(Kira)',
+      aiNote: engineModels?.poop ? `(Kira ${engineModels.poop} · Free OFF)` : '(Kira · Free OFF)',
+    },
+    {
+      id: 'nova',
+      publicName: 'Nova',
+      aiNote: engineModels?.nova ? `(SubQ AI ${engineModels.nova})` : '(SubQ AI · Free Daily)',
     },
   ];
 }
@@ -106,6 +113,9 @@ function getAdminTierLabel(
   if (item.tier.startsWith('custom_')) {
     const custom = customEngines.find((c) => c.id === item.tier);
     return custom ? `${custom.publicName} (${custom.adminName})` : item.tierLabel || item.tier;
+  }
+  if (item.tier === 'nova') {
+    return engineModels?.nova ? `Nova (SubQ AI ${engineModels.nova})` : 'Nova (SubQ AI)';
   }
   if (item.tier === 'poop') {
     return engineModels?.poop ? `Poop💩 (beta) (Kira ${engineModels.poop})` : 'Poop💩 (beta) (Kira)';
@@ -347,6 +357,15 @@ export function AdminTranslateCodesTab() {
                 </span>
                 <span
                   className={`px-2 py-1 rounded-lg border ${
+                    engineStatus.novaConfigured
+                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                      : 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                  }`}
+                >
+                  Nova: {engineStatus.novaConfigured ? 'Ready' : 'Key Missing'}
+                </span>
+                <span
+                  className={`px-2 py-1 rounded-lg border ${
                     engineStatus.b2Configured
                       ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
                       : 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300'
@@ -559,17 +578,19 @@ export function AdminTranslateCodesTab() {
                         className={`px-2 py-0.5 rounded-md text-[11px] font-semibold whitespace-nowrap ${
                           item.tier === 'pro'
                             ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                            : item.tier === 'poop'
-                              ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
-                              : item.tier === 'bunny'
-                                ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
-                                : item.tier === 'spitze'
-                                  ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
-                                  : item.tier === 'lite_max'
-                                    ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
-                                    : item.tier.startsWith('custom_')
-                                      ? 'bg-teal-500/15 text-teal-700 dark:text-teal-300'
-                                      : 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                            : item.tier === 'nova'
+                              ? 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300'
+                              : item.tier === 'poop'
+                                ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                                : item.tier === 'bunny'
+                                  ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                                  : item.tier === 'spitze'
+                                    ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
+                                    : item.tier === 'lite_max'
+                                      ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
+                                      : item.tier.startsWith('custom_')
+                                        ? 'bg-teal-500/15 text-teal-700 dark:text-teal-300'
+                                        : 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
                         }`}
                       >
                         {getAdminTierLabel(item, engineStatus?.engineModels, customEngines)}

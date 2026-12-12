@@ -494,7 +494,7 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS translate_access_codes (
     id TEXT PRIMARY KEY,
     code TEXT NOT NULL UNIQUE,
-    tier TEXT NOT NULL CHECK (tier IN ('pro', 'lite_pro', 'lite_max', 'spitze', 'bunny', 'poop') OR tier GLOB 'custom_[a-z0-9_]*'),
+    tier TEXT NOT NULL CHECK (tier IN ('pro', 'lite_pro', 'lite_max', 'spitze', 'bunny', 'poop', 'nova') OR tier GLOB 'custom_[a-z0-9_]*'),
     duration_minutes INTEGER NOT NULL DEFAULT 10,
     label TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'live' CHECK (status IN ('draft', 'live', 'revoked')),
@@ -520,7 +520,7 @@ db.exec(`
     source_language TEXT NOT NULL DEFAULT 'auto',
     target_language TEXT NOT NULL DEFAULT 'German',
     mode TEXT CHECK (mode IN ('bilingual', 'only')),
-    engine_tier TEXT CHECK (engine_tier IS NULL OR engine_tier IN ('pro', 'lite_pro', 'lite_max', 'spitze', 'bunny', 'poop') OR engine_tier GLOB 'custom_[a-z0-9_]*'),
+    engine_tier TEXT CHECK (engine_tier IS NULL OR engine_tier IN ('pro', 'lite_pro', 'lite_max', 'spitze', 'bunny', 'poop', 'nova') OR engine_tier GLOB 'custom_[a-z0-9_]*'),
     status TEXT NOT NULL DEFAULT 'parsed' CHECK (status IN ('parsed', 'running', 'paused', 'completed', 'failed', 'cancelled')),
     phase TEXT NOT NULL DEFAULT 'ready',
     total_chapters INTEGER NOT NULL DEFAULT 0,
@@ -561,7 +561,7 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_poop_daily_user_day ON translate_poop_daily_claims(user_id, claim_day);
 `);
 
-// Safely migrate existing SQLite translate tables when adding new engine tiers (e.g. 'spitze', 'bunny', 'poop')
+// Safely migrate existing SQLite translate tables when adding new engine tiers (e.g. 'spitze', 'bunny', 'poop', 'nova')
 {
   ensureColumn('translate_access_codes', 'assigned_user_id', 'TEXT');
 
@@ -573,6 +573,7 @@ db.exec(`
     (!codeTbl.sql.includes("'spitze'") ||
       !codeTbl.sql.includes("'bunny'") ||
       !codeTbl.sql.includes("'poop'") ||
+      !codeTbl.sql.includes("'nova'") ||
       !codeTbl.sql.includes('custom_'))
   ) {
     db.exec(`
@@ -581,7 +582,7 @@ db.exec(`
       CREATE TABLE translate_access_codes_new (
         id TEXT PRIMARY KEY,
         code TEXT NOT NULL UNIQUE,
-        tier TEXT NOT NULL CHECK (tier IN ('pro', 'lite_pro', 'lite_max', 'spitze', 'bunny', 'poop') OR tier GLOB 'custom_[a-z0-9_]*'),
+        tier TEXT NOT NULL CHECK (tier IN ('pro', 'lite_pro', 'lite_max', 'spitze', 'bunny', 'poop', 'nova') OR tier GLOB 'custom_[a-z0-9_]*'),
         duration_minutes INTEGER NOT NULL DEFAULT 10,
         label TEXT NOT NULL DEFAULT '',
         status TEXT NOT NULL DEFAULT 'live' CHECK (status IN ('draft', 'live', 'revoked')),
@@ -628,6 +629,7 @@ db.exec(`
     (!jobsTbl.sql.includes("'spitze'") ||
       !jobsTbl.sql.includes("'bunny'") ||
       !jobsTbl.sql.includes("'poop'") ||
+      !jobsTbl.sql.includes("'nova'") ||
       !jobsTbl.sql.includes('custom_') ||
       jobsTbl.sql.includes("DEFAULT 'Urdu'"))
   ) {
@@ -646,7 +648,7 @@ db.exec(`
         source_language TEXT NOT NULL DEFAULT 'auto',
         target_language TEXT NOT NULL DEFAULT 'German',
         mode TEXT CHECK (mode IN ('bilingual', 'only')),
-        engine_tier TEXT CHECK (engine_tier IS NULL OR engine_tier IN ('pro', 'lite_pro', 'lite_max', 'spitze', 'bunny', 'poop') OR engine_tier GLOB 'custom_[a-z0-9_]*'),
+        engine_tier TEXT CHECK (engine_tier IS NULL OR engine_tier IN ('pro', 'lite_pro', 'lite_max', 'spitze', 'bunny', 'poop', 'nova') OR engine_tier GLOB 'custom_[a-z0-9_]*'),
         status TEXT NOT NULL DEFAULT 'parsed' CHECK (status IN ('parsed', 'running', 'paused', 'completed', 'failed', 'cancelled')),
         phase TEXT NOT NULL DEFAULT 'ready',
         total_chapters INTEGER NOT NULL DEFAULT 0,

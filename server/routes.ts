@@ -171,6 +171,21 @@ import {
   setUserMikoDailyQuotaOverride,
 } from './mikoVoice.ts';
 import { getEngineConfig, saveEngineConfig, type ConfigurableEngine } from './translateEngineConfig.ts';
+import {
+  checkUserAiLimit,
+  clearFailedLoginAttempts,
+  createLimiter,
+  extractClientIp,
+  getTurnstileSiteKey,
+  isAccountLoginLocked,
+  isTurnstileConfigured,
+  isUnderAttack,
+  recordFailedLoginAttempt,
+  recordSecurityBlock,
+  sendRateLimit429,
+  strike,
+  verifyTurnstileToken,
+} from './security.ts';
 
 
 const uploadAvatarMemory = multer({
@@ -247,6 +262,7 @@ function buildPublicPlatformPayload() {
     maxSupportableFileBytes: infra.maxSupportableFileBytes,
     supabaseConfigured: isSupabaseConfigured(),
     maintenanceBanner: cfg.maintenanceBanner,
+    turnstileSiteKey: getTurnstileSiteKey(),
     appReleases: getPublicAppReleases(),
   };
 }
@@ -522,6 +538,27 @@ export function createApiRouter(): express.Router {
   const router = express.Router();
   startMeteredTurnUsagePoller(broadcastPlatformUpdate);
 
+  const registerHourlyLimiter = createLimiter({
+    name: 'register_hourly',
+    capacity: 5,
+    refillPerSec: 5 / 3600,
+  });
+  const registerHourlyUnderAttackLimiter = createLimiter({
+    name: 'register_hourly_ua',
+    capacity: 2,
+    refillPerSec: 2 / 3600,
+  });
+  const registerDailyLimiter = createLimiter({
+    name: 'register_daily',
+    capacity: 20,
+    refillPerSec: 20 / 86400,
+  });
+  const uploadChunkLimiter = createLimiter({
+    name: 'upload_chunk',
+    capacity: 120,
+    refillPerSec: 10,
+  });
+
   // Public health endpoint (must respond immediately for Cloud Run / startup probes)
   router.get('/health', (_req, res) => {
     res.json({ ok: true, service: 'p2p chats', timestamp: new Date().toISOString() });
@@ -728,57 +765,101 @@ export function createApiRouter(): express.Router {
   // ============================================================================
   // AUTHENTICATION (USERNAME + PASSWORD ONLY — NO FORGOT/RESET PASSWORD)
   // ============================================================================
-  router.post('/auth/register', rateLimit('register', 12, 15 * 60 * 1000), async (req, res) => {
-    try {
-      const cfg = getPlatformConfig();
-      if (cfg.maintenanceMode) {
-        res.status(503).json({ error: cfg.maintenanceBanner || 'Platform is temporarily in maintenance mode.' });
+  router.post(
+    '/auth/register',
+    (req, res, next) => {
+      const ip = extractClientIp(req);
+      const underAttack = isUnderAttack();
+      const hourly = underAttack
+        ? registerHourlyUnderAttackLimiter.take(`ip:${ip}`, 1)
+        : registerHourlyLimiter.take(`ip:${ip}`, 1);
+      if (!hourly.ok) {
+        strike(ip, 1);
+        recordSecurityBlock('429', ip);
+        sendRateLimit429(res, hourly.retryAfterSec);
         return;
       }
-      if (!cfg.registrationEnabled) {
-        res.status(403).json({ error: 'New registrations are currently paused by the administrator.' });
+      const daily = registerDailyLimiter.take(`ip:${ip}`, underAttack ? 2 : 1);
+      if (!daily.ok) {
+        strike(ip, 1);
+        recordSecurityBlock('429', ip);
+        sendRateLimit429(res, daily.retryAfterSec);
         return;
       }
-
-      const { username, displayName, password, confirmPassword, contactEmail, publicKeyJwk, fingerprint, deviceLabel, theme } =
-        req.body as Record<string, unknown>;
-      const initialTheme = theme === 'dark' ? 'dark' : 'light';
-
-      const usernameErr = validateUsername(username);
-      if (usernameErr) {
-        res.status(400).json({ error: usernameErr });
-        return;
-      }
-
-      const passwordErr = validateStrongPassword(password);
-      if (passwordErr) {
-        res.status(400).json({ error: passwordErr });
-        return;
-      }
-
-      if (password !== confirmPassword) {
-        res.status(400).json({ error: 'Password and Confirm Password must match.' });
-        return;
-      }
-
-      const cleanUsername = String(username).trim();
-      const usernameLower = cleanUsername.toLowerCase();
-      const cleanDisplay =
-        typeof displayName === 'string' && displayName.trim().length >= 2
-          ? displayName.trim().slice(0, 60)
-          : cleanUsername;
-
-      let cleanEmail: string | null = null;
-      if (typeof contactEmail === 'string' && contactEmail.trim().length > 0) {
-        const trimmedEmail = contactEmail.trim();
-        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
-          res.status(400).json({ error: 'Please provide a valid contact email or leave it blank.' });
+      next();
+    },
+    async (req, res) => {
+      try {
+        const cfg = getPlatformConfig();
+        if (cfg.maintenanceMode) {
+          res.status(503).json({ error: cfg.maintenanceBanner || 'Platform is temporarily in maintenance mode.' });
           return;
         }
-        cleanEmail = trimmedEmail;
-      }
+        if (!cfg.registrationEnabled) {
+          res.status(403).json({ error: 'New registrations are currently paused by the administrator.' });
+          return;
+        }
 
-      await syncMissingProfilesFromCloudIfStale(true);
+        const {
+          username,
+          displayName,
+          password,
+          confirmPassword,
+          contactEmail,
+          publicKeyJwk,
+          fingerprint,
+          deviceLabel,
+          theme,
+          turnstileToken,
+        } = req.body as Record<string, unknown>;
+        const initialTheme = theme === 'dark' ? 'dark' : 'light';
+
+        const usernameErr = validateUsername(username);
+        if (usernameErr) {
+          res.status(400).json({ error: usernameErr });
+          return;
+        }
+
+        const passwordErr = validateStrongPassword(password);
+        if (passwordErr) {
+          res.status(400).json({ error: passwordErr });
+          return;
+        }
+
+        if (password !== confirmPassword) {
+          res.status(400).json({ error: 'Password and Confirm Password must match.' });
+          return;
+        }
+
+        const cleanUsername = String(username).trim();
+        const usernameLower = cleanUsername.toLowerCase();
+        const cleanDisplay =
+          typeof displayName === 'string' && displayName.trim().length >= 2
+            ? displayName.trim().slice(0, 60)
+            : cleanUsername;
+
+        let cleanEmail: string | null = null;
+        if (typeof contactEmail === 'string' && contactEmail.trim().length > 0) {
+          const trimmedEmail = contactEmail.trim();
+          if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+            res.status(400).json({ error: 'Please provide a valid contact email or leave it blank.' });
+            return;
+          }
+          cleanEmail = trimmedEmail;
+        }
+
+        if (isTurnstileConfigured()) {
+          const clientIp = extractClientIp(req);
+          const verified = await verifyTurnstileToken(turnstileToken, clientIp);
+          if (!verified) {
+            strike(clientIp, 1);
+            recordSecurityBlock('authFail', clientIp);
+            res.status(400).json({ error: 'Verification failed. Please try again.' });
+            return;
+          }
+        }
+
+        await syncMissingProfilesFromCloudIfStale(true);
 
       const existing = db
         .prepare('SELECT id FROM profiles WHERE username_lower = ?')
@@ -939,6 +1020,17 @@ export function createApiRouter(): express.Router {
         return;
       }
 
+      const lockedSeconds = isAccountLoginLocked(usernameLower);
+      if (lockedSeconds > 0) {
+        recordSecurityBlock('accountLock', extractClientIp(req));
+        sendRateLimit429(
+          res,
+          lockedSeconds,
+          'Too many failed sign-in attempts for this account. Please wait 15 minutes and try again.'
+        );
+        return;
+      }
+
       await ensureCloudSqlHydrated().catch(() => {});
 
       const selectLoginProfile = () =>
@@ -957,6 +1049,10 @@ export function createApiRouter(): express.Router {
       }
 
       if (!row) {
+        const clientIp = extractClientIp(req);
+        strike(clientIp, 1);
+        recordSecurityBlock('authFail', clientIp);
+        recordFailedLoginAttempt(usernameLower);
         res.status(401).json({ error: 'Invalid username or password.' });
         return;
       }
@@ -970,9 +1066,15 @@ export function createApiRouter(): express.Router {
         }
       }
       if (!ok) {
+        const clientIp = extractClientIp(req);
+        strike(clientIp, 1);
+        recordSecurityBlock('authFail', clientIp);
+        recordFailedLoginAttempt(usernameLower);
         res.status(401).json({ error: 'Invalid username or password.' });
         return;
       }
+
+      clearFailedLoginAttempts(usernameLower);
 
       if (row.account_status === 'banned') {
         res.status(403).json({ error: 'This account has been permanently banned.' });
@@ -1488,7 +1590,7 @@ export function createApiRouter(): express.Router {
   // ============================================================================
   // USER SEARCH, PROFILES & INVITE LINKS (STRICTLY 1-TO-1 DISCOVERY)
   // ============================================================================
-  router.get('/users/search', requireAuth, rateLimit('search', 60, 60 * 1000), async (req: AuthedRequest, res) => {
+  router.get('/users/search', requireAuth, rateLimit('search', 30, 60 * 1000), async (req: AuthedRequest, res) => {
     await syncMissingProfilesFromCloudIfStale();
     const cfg = getPlatformConfig();
     if (!cfg.userSearchEnabled) {
@@ -3344,6 +3446,21 @@ export function createApiRouter(): express.Router {
         if (peer && isBlockedBetween(req.userId!, peer.user_id)) {
           res.status(403).json({ error: 'Messaging is disabled because one account has blocked the other.' });
           return;
+        }
+
+        if (peer && peer.user_id === COMPANION_USER_ID) {
+          const aiCheck = checkUserAiLimit(req.userId!);
+          if (!aiCheck.ok) {
+            recordSecurityBlock('aiLimit', extractClientIp(req));
+            sendRateLimit429(
+              res,
+              aiCheck.retryAfterSec,
+              aiCheck.reason === 'daily'
+                ? 'Daily AI limit reached. Please try again tomorrow.'
+                : undefined
+            );
+            return;
+          }
         }
 
         const { ciphertext, iv, senderPublicKey, replyToId, clientMessageId, recoveryPlaintext } =
@@ -5476,6 +5593,15 @@ export function createApiRouter(): express.Router {
   router.put(
     '/attachments/upload/:uploadId/chunk',
     requireAuth,
+    (req: AuthedRequest, res, next) => {
+      const hit = uploadChunkLimiter.take(`u:${req.userId!}`, 1);
+      if (!hit.ok) {
+        recordSecurityBlock('429', extractClientIp(req));
+        sendRateLimit429(res, hit.retryAfterSec);
+        return;
+      }
+      next();
+    },
     express.raw({ type: 'application/octet-stream', limit: '5mb' }),
     (req: AuthedRequest, res) => {
       const cfg = getPlatformConfig();
@@ -7292,7 +7418,7 @@ export function createApiRouter(): express.Router {
         key: 'KIRA_API_KEY',
         label: 'Poop API Key 1 (Kira)',
         category: 'translations',
-        description: 'Kira API key exclusively for the Poop (beta) translation engine. Add more keys below (Key 2-5) to share the load between users.',
+        description: 'Kira API key exclusively for the Poop (beta) translation engine (Free daily pass is OFF — manual codes only).',
         engineTiers: [
           {
             tier: 'poop',
@@ -7307,6 +7433,25 @@ export function createApiRouter(): express.Router {
       { key: 'KIRA_API_KEY_5', label: 'Poop API Key 5 (Kira)', category: 'translations', description: 'Optional extra Poop key. New users are placed on the least busy key automatically.' },
       { key: 'KIRA_API_URL', label: 'Poop API URL (Kira)', category: 'translations', description: 'Kira endpoint base URL for the Poop translation engine.' },
       { key: 'KIRA_MODEL', label: 'Poop Model ID (Kira)', category: 'translations', description: 'Model ID used by the Poop (beta) translation engine (e.g. subq-savant-1.4 or any model available on your Kira key).' },
+      {
+        key: 'NOVA_API_KEY',
+        label: 'Nova API Key 1 (SubQ AI · Free Daily ON)',
+        category: 'translations',
+        description: 'SubQ AI API key (console.subq.ai) for the free daily Nova translation engine. Add keys 2-5 below to share load.',
+        engineTiers: [
+          {
+            tier: 'nova',
+            label: 'Nova (Free Daily)',
+            defaultModel: (process.env.NOVA_MODEL || '').trim() || 'subq-savant-1.4',
+          },
+        ],
+      },
+      { key: 'NOVA_API_KEY_2', label: 'Nova API Key 2 (SubQ AI)', category: 'translations', description: 'Optional extra Nova key. New users are placed on the least busy key automatically.' },
+      { key: 'NOVA_API_KEY_3', label: 'Nova API Key 3 (SubQ AI)', category: 'translations', description: 'Optional extra Nova key. New users are placed on the least busy key automatically.' },
+      { key: 'NOVA_API_KEY_4', label: 'Nova API Key 4 (SubQ AI)', category: 'translations', description: 'Optional extra Nova key. New users are placed on the least busy key automatically.' },
+      { key: 'NOVA_API_KEY_5', label: 'Nova API Key 5 (SubQ AI)', category: 'translations', description: 'Optional extra Nova key. New users are placed on the least busy key automatically.' },
+      { key: 'NOVA_API_URL', label: 'Nova API URL (SubQ AI)', category: 'translations', description: 'SubQ AI OpenAI-compatible base URL (default: https://api.subq.ai/v1).' },
+      { key: 'NOVA_MODEL', label: 'Nova Model ID (SubQ AI)', category: 'translations', description: 'Model ID used by the free daily Nova translation engine (e.g. subq-savant-1.4 or any model on console.subq.ai).' },
       { key: 'METERED_API_KEY', label: 'Metered API Key', category: 'calling', description: 'Metered TURN relay API key for voice calls.' },
       { key: 'METERED_SECRET_KEY', label: 'Metered Secret Key', category: 'calling', description: 'Metered TURN usage monitoring and quota enforcement secret key.' },
       { key: 'METERED_APP_NAME', label: 'Metered App Subdomain', category: 'calling', description: 'Metered app name or host subdomain (*.metered.live).' },
@@ -7331,6 +7476,11 @@ export function createApiRouter(): express.Router {
       if (def.key === 'KIRA_MODEL') {
         const poopCfg = getEngineConfig('poop');
         val = poopCfg.model || val;
+      } else if (def.key === 'NOVA_MODEL') {
+        const novaCfg = getEngineConfig('nova');
+        val = novaCfg.model || val;
+      } else if (def.key === 'NOVA_API_URL') {
+        val = (val || '').trim() || 'https://api.subq.ai/v1';
       }
       const linkedEngines = def.engineTiers?.map((et) => {
         const cfg = getEngineConfig(et.tier);
@@ -7385,6 +7535,13 @@ export function createApiRouter(): express.Router {
         saveEngineConfig('poop', { model: valStr }, 'admin', 'Updated via API Keys');
       } catch (err) {
         res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid Poop model name.' });
+        return;
+      }
+    } else if (keyName === 'NOVA_MODEL') {
+      try {
+        saveEngineConfig('nova', { model: valStr }, 'admin', 'Updated via API Keys');
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid Nova model name.' });
         return;
       }
     }
@@ -7658,7 +7815,21 @@ export function createApiRouter(): express.Router {
   router.post(
     '/buddy/react',
     requireAuth,
-    rateLimit('buddy_react', 40, 60 * 1000),
+    (req: AuthedRequest, res, next) => {
+      const aiCheck = checkUserAiLimit(req.userId!);
+      if (!aiCheck.ok) {
+        recordSecurityBlock('aiLimit', extractClientIp(req));
+        sendRateLimit429(
+          res,
+          aiCheck.retryAfterSec,
+          aiCheck.reason === 'daily'
+            ? 'Daily AI limit reached. Please try again tomorrow.'
+            : undefined
+        );
+        return;
+      }
+      next();
+    },
     async (req: AuthedRequest, res) => {
       const cfg = getPlatformConfig();
       if (!cfg.p2pBuddyEnabled) {
